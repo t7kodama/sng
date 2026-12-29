@@ -280,3 +280,59 @@ mod tests {
         p.kill();
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<i32>) {
+        let (tx, rx) = mpsc::channel();
+        let launch = Launch { argv: argv.iter().map(|s| s.to_string()).collect(), cwd: std::env::temp_dir(), env: std::env::vars().collect(), cols: 60, rows: 8, scrollback: 100 };
+        let pane = Pane::spawn(&launch, move |s| {
+            if let Signal::Exited(code) = s {
+                let _ = tx.send(code);
+            }
+        });
+        (pane.unwrap(), rx)
+    }
+
+    fn wait_for(p: &Pane, what: &str) {
+        let start = Instant::now();
+        while !p.emulator().bottom_text().iter().any(|l| l.contains(what)) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what:?} in {:?}", p.emulator().bottom_text());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn output_and_exit_code_arrive() {
+        let (p, rx) = spawn(&["cmd.exe", "/c", "echo hello from cmd& exit 3"]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(3));
+        wait_for(&p, "hello from cmd");
+    }
+
+    #[test]
+    fn typing_reaches_the_process() {
+        let (p, rx) = spawn(&["cmd.exe"]);
+        wait_for(&p, ">");
+        p.write(b"echo two%RANDOM:~0,0%words\r");
+        wait_for(&p, "twowords");
+        p.write(b"exit 5\r");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(5));
+    }
+
+    #[test]
+    fn kill_ends_the_process() {
+        let (p, rx) = spawn(&["cmd.exe"]);
+        wait_for(&p, ">");
+        p.kill();
+        rx.recv_timeout(Duration::from_secs(10)).expect("killed");
+    }
+
+    #[test]
+    fn missing_command_reports_error() {
+        let launch = Launch { argv: vec!["no-such-command-xyz".into()], cwd: std::env::temp_dir(), env: std::env::vars().collect(), cols: 10, rows: 2, scrollback: 0 };
+        assert!(Pane::spawn(&launch, |_| {}).err().expect("must fail").to_string().contains("no-such-command-xyz"));
+    }
+}

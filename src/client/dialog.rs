@@ -527,7 +527,11 @@ mod tests {
 
     #[test]
     fn a_custom_command_line_is_split_like_a_shell_would() {
-        assert_eq!(split_command(r#"aider --model "gpt 5" it\ s 'a b'"#), Ok(vec!["aider".into(), "--model".into(), "gpt 5".into(), "it s".into(), "a b".into()]));
+        let words = |v: &[&str]| Ok(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(split_command(r#"aider --model "gpt 5" 'a b'"#), words(&["aider", "--model", "gpt 5", "a b"]));
+        // On Windows the backslash separates directories instead.
+        let path = if cfg!(windows) { words(&[r"C:\tools\x.exe", "y"]) } else { words(&["C:toolsx.exe", "y"]) };
+        assert_eq!(split_command(r"C:\tools\x.exe y"), path);
         assert!(split_command("oops 'unfinished").is_err());
     }
 
