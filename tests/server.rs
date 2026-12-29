@@ -378,7 +378,7 @@ fn the_gist_tells_what_an_agent_wants() {
     let p = spawn_finisher(&s, &mut c);
     c.type_in(p, "go\r");
     c.wait_status(p, Status::Done);
-    assert_eq!(c.pane(p).unwrap().gist, "Ship it?");
+    assert_eq!(c.pane(p).unwrap().gist, "Ship it? — All green.");
     c.type_in(p, "ask\r");
     c.wait_status(p, Status::Blocked);
     assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build");

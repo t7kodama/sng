@@ -2,7 +2,7 @@
 use crate::cli::duration;
 use crate::client::theme::{self, rgb, status_color, status_sign, Rgb};
 use crate::client::world::{Activity, Screen};
-use crate::gfx::buffer::{fit, width, Buffer, Style};
+use crate::gfx::buffer::{fit, width, wrap, Buffer, Style};
 use crate::gfx::color::{mix, scale, xterm};
 use crate::layout::Rect;
 use crate::proto::*;
@@ -103,8 +103,27 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
             bottom -= 1;
         }
     }
+    let rows = (bottom - y).max(0) as usize;
+    if matches!(p.status, Status::Blocked | Status::Done) && !p.gist.is_empty() && iw >= 8 {
+        // The agent has told us what it wants: that reads better than a cut-off screen.
+        let mut lines = wrap(&p.gist, iw);
+        let options = if blocked { card.screen.map(|s| options(s, rows.saturating_sub(lines.len()))).unwrap_or_default() } else { Vec::new() };
+        let cut = lines.len() > rows;
+        lines.truncate(rows);
+        if let (true, Some(l)) = (cut, lines.last_mut()) {
+            *l = fit(&format!("{l}……"), iw);
+        }
+        let ink = mix(color, theme::WHITE, 0.72);
+        let n = lines.len();
+        for (i, l) in lines.iter().enumerate() {
+            b.text_over(ix, y + 1 + i as i32, l, rgb(ink), if blocked { attr::BOLD } else { 0 });
+        }
+        for (i, row) in options.into_iter().enumerate() {
+            screen_line(b, ix, y + 1 + (n + i) as i32, iw, row, 0.8);
+        }
+        return;
+    }
     if let Some(s) = card.screen {
-        let rows = (bottom - y).max(0) as usize;
         let lines = if blocked { question(s, rows, &p.kind) } else { latest(s, rows, &p.kind) };
         let shade = if blocked { 0.95 } else { 0.68 };
         for (i, row) in lines.into_iter().enumerate() {
@@ -242,6 +261,17 @@ pub fn gist(info: &PaneInfo, screen: Option<&Screen>) -> String {
     let words = |r: &Row| string(r).split_whitespace().collect::<Vec<_>>().join(" ");
     let lines: Vec<String> = lines.into_iter().map(words).filter(|l| !l.starts_with(['❯', '›']) && !l.is_empty()).collect();
     lines.join(" · ").trim_start_matches(['●', '•', ' ']).chars().take(200).collect()
+}
+
+/// The answers a dialog offers: `❯ 1. Yes`, `  2. No`.
+fn options(s: &Screen, n: usize) -> Vec<&Row> {
+    let offers = |r: &&Row| {
+        let t = string(r);
+        let t = t.trim().trim_start_matches(['❯', '›', ' ']);
+        t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().nth(1) == Some('.')
+    };
+    let v: Vec<&Row> = s.lines.iter().rev().filter(offers).take(9).collect();
+    v.into_iter().rev().take(n).collect()
 }
 
 fn screen_line(b: &mut Buffer, x: i32, y: i32, w: usize, row: &Row, shade: f32) {

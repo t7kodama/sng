@@ -67,6 +67,20 @@ fn main() {
             }
             a.idle()
         }
+        "crew" => {
+            // One of many who keep an operator busy: works, then asks or reports.
+            std::thread::sleep(Duration::from_millis(a.rng.below(2500) as u64));
+            loop {
+                for _ in 0..2 + a.rng.below(9) {
+                    a.work();
+                }
+                if a.rng.below(2) == 0 {
+                    a.ask();
+                } else {
+                    a.report();
+                }
+            }
+        }
         "blocked" => {
             for _ in 0..2 {
                 a.work();
@@ -233,10 +247,11 @@ impl Actor {
     fn ask(&mut self) {
         let rule = format!("\x1b[90m{}\x1b[0m", "─".repeat(self.size.0));
         self.title(false, 0);
-        hook(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#);
+        let cmd = self.rng.pick(&["terraform apply -auto-approve", "git push origin main", "npm publish --access public", "rm -rf dist && npm run build", "psql -f migrate.sql", "docker compose up -d"]);
+        hook(&format!(r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"{cmd}"}}}}"#));
         let keep = self.lines.clone();
         let q = [
-            "", &rule, " \x1b[1;38;5;111mBash command\x1b[0m", "", "   terraform apply -auto-approve", "   \x1b[90mApply the infrastructure changes\x1b[0m", "", " Do you want to proceed?",
+            "", &rule, " \x1b[1;38;5;111mBash command\x1b[0m", "", &format!("   {cmd}"), "   \x1b[90mNeeded for the next step\x1b[0m", "", " Do you want to proceed?",
             " \x1b[38;5;111m❯ 1. Yes\x1b[0m", "   2. Yes, and don't ask again for terraform apply commands", "   3. No", "", " \x1b[90mEsc to cancel · Tab to amend\x1b[0m",
         ];
         let (_, h) = self.size;
@@ -256,6 +271,31 @@ impl Actor {
                 break;
             }
         }
+    }
+
+    /// Ends the turn with a message and waits for the next instruction.
+    fn report(&mut self) {
+        const SAID: &[&str] = &[
+            "ログイン処理を直し、テスト 42 件が通りました。コミットしてよいですか？",
+            "原因はキャッシュの期限切れでした。修正方針は 2 つあります。どちらにしますか？",
+            "マイグレーションを書きました。本番に近いデータで試しますか？",
+            "リファクタリングが終わりました。差分は 8 ファイル、挙動は変えていません。",
+            "The flaky test was a race in teardown. Fixed, and it passed 50 runs. Merge?",
+            "README を更新しました。英語版も作りますか？",
+            "型エラーをすべて解消しました。次は lint の警告 12 件に進みます。",
+        ];
+        let said = self.rng.pick(SAID);
+        self.say(&["", &format!("● {said}")]);
+        hook(&format!(r#"{{"hook_event_name":"Stop","last_assistant_message":"{said}"}}"#));
+        self.title(false, 0);
+        self.draw(None);
+        while let Ok(k) = self.keys.recv() {
+            if k.contains(&b'\r') {
+                break;
+            }
+        }
+        self.say(&["", "\x1b[48;5;237m❯ それでお願いします \x1b[0m"]);
+        hook(r#"{"hook_event_name":"UserPromptSubmit"}"#);
     }
 
     fn idle(&mut self) {

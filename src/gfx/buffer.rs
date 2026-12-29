@@ -162,6 +162,34 @@ pub fn fit(text: &str, max: usize) -> String {
     out
 }
 
+/// Breaks a text into lines of at most `max` columns, between words where it has words.
+pub fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for word in text.split_inclusive(' ') {
+        let w = width(word.trim_end());
+        if used > 0 && used + w > max && w <= max {
+            lines.push(String::new());
+            used = 0;
+        }
+        for c in word.chars() {
+            let cw = c.width().unwrap_or(0);
+            if used + cw > max {
+                if c == ' ' {
+                    continue;
+                }
+                lines.push(String::new());
+                used = 0;
+            }
+            if let Some(l) = lines.last_mut() {
+                l.push(c);
+            }
+            used += cw;
+        }
+    }
+    lines.iter().map(|l| l.trim_end().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
 /// What the user's terminal can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Depth {
@@ -370,6 +398,17 @@ mod tests {
         assert_eq!((b.get(1, 0).ch, b.get(2, 0).ch, b.get(3, 0).ch, b.get(5, 0).ch), ('日', '\0', '本', ' '));
         b.text(0, 5, "off screen", RED);
         b.text(9, 0, "off screen", RED);
+    }
+
+    #[test]
+    fn text_wraps_between_words_and_wide_characters() {
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("README を更新しました", 10), ["README を", "更新しまし", "た"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert!(wrap("", 5).is_empty() && wrap("日本", 1).len() <= 2);
+        for line in wrap("混ぜた mixed テキスト text を折り返す", 9) {
+            assert!(width(&line) <= 9);
+        }
     }
 
     #[test]

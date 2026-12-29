@@ -29,6 +29,7 @@ for place in api web infra billing search mobile ml-train docs auth gateway etl 
     [ $((i % 3)) -ne 2 ] || act=codex
     case " ${BLOCKED:-3} " in *" $i "*) mood=blocked ;; esac
     case " ${DONE:-6} " in *" $i "*) mood=done ;; esac
+    [ -z "${CREW:-}" ] || mood=crew
     ACT=$act SEED=$i MOOD=$mood "$SNG_BIN" new --cwd "$SNG_DIR/$place" -- "$SNG_DIR/bin/$act" >/dev/null
     [ -z "${LATE:-}" ] || sleep 0.4
 done

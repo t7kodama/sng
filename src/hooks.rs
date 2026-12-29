@@ -106,8 +106,35 @@ pub fn gist(message: &str) -> String {
         })
         .filter(|l| !l.is_empty())
         .collect();
-    let question = lines.iter().rev().take(4).find(|l| l.ends_with(['?', '？']));
-    question.or(lines.first()).map(|l| l.chars().take(160).collect()).unwrap_or_default()
+    let all: Vec<&str> = lines.iter().flat_map(|l| sentences(l)).collect();
+    let question = all.iter().rev().take(4).find(|s| s.ends_with(['?', '？']));
+    let text = match (question, all.first()) {
+        (Some(q), Some(first)) if q != first => format!("{q} — {first}"),
+        (Some(q), _) => q.to_string(),
+        _ => all.join(" "),
+    };
+    text.chars().take(160).collect()
+}
+
+/// Splits after `。！？`, and after `. ! ?` where a space follows.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let ends = match c {
+            '。' | '！' | '？' => true,
+            '.' | '!' | '?' => chars.peek().is_none_or(|n| n.1 == ' '),
+            _ => false,
+        };
+        if ends {
+            out.push(line[from..i + c.len_utf8()].trim());
+            from = i + c.len_utf8();
+        }
+    }
+    out.push(line[from..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 fn tool_name(raw: &str) -> String {
@@ -180,7 +207,7 @@ mod tests {
         );
         assert_eq!(
             p(r###"{"hook_event_name":"Stop","last_assistant_message":"## Done\n\nAll **42** tests pass."}"###),
-            Some(HookEvent::Stop { said: "Done".into() })
+            Some(HookEvent::Stop { said: "Done All 42 tests pass.".into() })
         );
         assert_eq!(p(r#"{"hook_event_name":"Stop"}"#), Some(HookEvent::Stop { said: String::new() }));
         assert_eq!(p(r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#), None);
@@ -194,9 +221,11 @@ mod tests {
 
     #[test]
     fn the_gist_is_the_question_or_else_the_first_line() {
-        assert_eq!(gist("調査が終わりました。\n\n原因は `cache.rs` です。\n\n修正してよいですか？\n"), "修正してよいですか？");
-        assert_eq!(gist("\n\n- **修正**を入れ、`npm test` が通りました。\n- 次は README です。"), "修正を入れ、npm test が通りました。");
-        assert_eq!(gist("Is it A?\nI checked. It is B.\nShall I go on?"), "Shall I go on?");
+        assert_eq!(gist("調査が終わりました。\n\n原因は `cache.rs` です。\n\n修正してよいですか？\n"), "修正してよいですか？ — 調査が終わりました。");
+        assert_eq!(gist("README を更新しました。英語版も作りますか？"), "英語版も作りますか？ — README を更新しました。");
+        assert_eq!(gist("\n\n- **修正**を入れ、`npm test` が通りました。\n- 次は README です。"), "修正を入れ、npm test が通りました。 次は README です。");
+        assert_eq!(gist("Is it A?\nI checked cache.rs. It is B.\nShall I go on?"), "Shall I go on? — Is it A?");
+        assert_eq!(gist("Really?"), "Really?");
         assert_eq!(gist("```rust\nlet x = y?;\n```\nFixed the parser."), "Fixed the parser.", "code is not a question");
         assert_eq!(gist(""), "");
         assert!(gist(&"長い".repeat(500)).chars().count() <= 160);

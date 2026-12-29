@@ -88,6 +88,9 @@ impl Finder {
             b.text(x + at as i32, y, &fit(&c.about, w.saturating_sub(at)), Style { fg: rgb(theme::SLATE), bg: ground, attrs: 0 });
             zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, c.pane));
         }
+        if zones.is_empty() && room > 0 {
+            b.text(x, r.y as i32 + 4, tr("nobody matches", "見つかりません"), Style { fg: rgb(theme::SLATE), ..plain });
+        }
         self.zones = zones;
         cursor(b, cx, r.y as i32 + 2)
     }
