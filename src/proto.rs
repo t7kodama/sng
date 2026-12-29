@@ -31,6 +31,8 @@ pub mod attr {
     pub const HIDDEN: u16 = 1 << 5;
     pub const STRIKE: u16 = 1 << 6;
     pub const UNDERCURL: u16 = 1 << 7;
+    /// Not a look: on the last cell of a row, the text goes on in the next row.
+    pub const WRAPPED: u16 = 1 << 8;
 }
 
 /// One terminal cell. The right half of a wide character is a cell with `ch == '\0'`.

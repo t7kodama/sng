@@ -70,7 +70,7 @@ fn is_braille(c: char) -> bool {
 }
 
 /// A horizontal line, possibly with a session name set into it.
-fn is_rule(l: &str) -> bool {
+pub fn is_rule(l: &str) -> bool {
     let t = l.trim();
     t.starts_with("───") && t.ends_with('─')
 }

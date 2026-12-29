@@ -1,9 +1,10 @@
 //! The command line.
-use crate::client::conn::Conn;
+use crate::client::{self, conn::Conn};
+use crate::config::Config;
 use crate::proto::*;
 use crate::{hooks, paths, server, transport};
-use anyhow::{bail, Context, Result};
-use std::io::Read;
+use anyhow::{anyhow, bail, Context, Result};
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ inside, ctrl+b ? shows the keys.";
 pub fn main(args: Vec<String>) -> Result<()> {
     let rest = args.get(1..).unwrap_or_default();
     match args.first().map(|s| s.as_str()) {
-        None => bail!("not built yet"),
+        None => open(),
         Some("new") => new(rest),
         Some("ls" | "list") => list(),
         Some("kill") => kill(rest),
@@ -45,6 +46,17 @@ pub fn main(args: Vec<String>) -> Result<()> {
         }
         Some(other) => bail!("unknown command `{other}`\n\n{HELP}"),
     }
+}
+
+fn open() -> Result<()> {
+    if std::env::var_os("SNG_PANE").is_some() {
+        bail!("this already is a terminal inside the singularity; ctrl+b space shows the top screen");
+    }
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("this needs a terminal; `sng help` lists commands that do not");
+    }
+    let config = Config::load(&paths::config_file()).map_err(|e| anyhow!(e))?;
+    client::app::run(config)
 }
 
 fn new(args: &[String]) -> Result<()> {

@@ -1,0 +1,237 @@
+//! One agent, one card: who it is, how it is doing, what it is saying.
+use crate::cli::duration;
+use crate::client::theme::{self, rgb, status_color, status_sign, Rgb};
+use crate::client::world::{Activity, Screen};
+use crate::gfx::buffer::{fit, width, Buffer, Style};
+use crate::gfx::color::{mix, scale, xterm};
+use crate::layout::Rect;
+use crate::proto::*;
+use crate::server::detect::is_rule;
+
+pub struct Card<'a> {
+    pub number: usize,
+    pub info: &'a PaneInfo,
+    pub since_ms: u64,
+    pub screen: Option<&'a Screen>,
+    pub activity: Option<&'a Activity>,
+    pub selected: bool,
+    /// 0..1, breathing; stays at 1 when effects are off.
+    pub pulse: f32,
+    /// Position of the light running around the border, 0..1.
+    pub comet: Option<f32>,
+}
+
+const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Draws a card over whatever is there; `ground` says what is behind a cell.
+pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> Rgb) {
+    if r.w < 4 || r.h == 0 {
+        return;
+    }
+    let p = card.info;
+    let color = status_color(p.status);
+    let blocked = p.status == Status::Blocked;
+    let bg = |x: u16, y: u16| if blocked { mix(ground(x, y), theme::RED, 0.16 * card.pulse) } else { ground(x, y) };
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            b.put(x as i32, y as i32, ' ', Style { bg: rgb(bg(x, y)), ..Style::default() });
+        }
+    }
+    let (x, y, w, h) = (r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+    let line = match (blocked, card.selected) {
+        (true, _) => mix(scale(theme::RED, 0.45), (255, 120, 140), card.pulse),
+        (_, true) => theme::WHITE,
+        _ => scale(color, 0.35 + 0.3 * card.pulse),
+    };
+    let strong = if card.selected || blocked { attr::BOLD } else { 0 };
+    if h >= 3 {
+        border(b, r, card, line, strong);
+    }
+
+    // Title: number, sign, name; on the right how long it has been like this.
+    let call = if blocked { " NEEDS YOU " } else { "" };
+    let time = match p.exit_code {
+        Some(c) => format!(" exit {c} "),
+        None => format!(" {} ", duration(card.since_ms)),
+    };
+    let inset = if h >= 3 { 2 } else { 0 };
+    let room = (w - 2 * inset) as usize;
+    let head = format!(" {} {} ", card.number, status_sign(p.status));
+    let time = if room >= width(&head) + 10 + width(&time) + width(call) { time } else { String::new() };
+    let call = if room >= width(&head) + 4 + width(call) { call } else { "" };
+    let name = short_name(&p.name, room.saturating_sub(width(&head) + width(&time) + width(call) + 1));
+    let untold = blocked && call.is_empty();
+    let mut at = x + inset;
+    at += b.text_over(at, y, &head, rgb(if blocked { theme::WHITE } else { color }), attr::BOLD);
+    at += b.text_over(at, y, &format!("{name} "), rgb(theme::WHITE), attr::BOLD);
+    if !call.is_empty() {
+        b.text(at, y, call, Style { fg: rgb(theme::WHITE), bg: rgb(theme::RED), attrs: attr::BOLD });
+    }
+    b.text_over(x + w - inset - width(&time) as i32, y, &time, rgb(mix(color, theme::WHITE, 0.2)), 0);
+    if h < 3 {
+        return;
+    }
+    if untold {
+        let s = fit("NEEDS YOU", room);
+        b.text(x + (w - width(&s) as i32) / 2, y + h - 2, &s, Style { fg: rgb(theme::WHITE), bg: rgb(theme::RED), attrs: attr::BOLD });
+    }
+
+    let (ix, iw) = (x + 2, (w - 4).max(0) as usize);
+    let mut bottom = y + h - 2;
+    if untold {
+        bottom -= 1;
+    }
+    // From the bottom up: pulse, tool line, then as much of the terminal as fits.
+    if !(blocked && h < 5) {
+        let load = if p.cpu >= 1.0 { format!(" {:>3.0}%", p.cpu) } else { String::new() };
+        let load = if iw > 18 { load } else { String::new() };
+        let tall = if h >= 9 { 2 } else { 1 };
+        wave(b, ix, bottom, iw - width(&load), tall, card, color);
+        b.text_over(ix + (iw - width(&load)) as i32, bottom, &load, rgb(theme::SLATE), 0);
+        bottom -= tall;
+    }
+    if bottom > y + 1 || (bottom == y + 1 && h >= 4) {
+        let mut subs = String::new();
+        if !p.subagents.is_empty() {
+            subs = format!(" {}×{}", "◌".repeat(p.subagents.len().min(4)), p.subagents.len());
+        }
+        let tool = p.tool.as_ref().map(|(n, d)| if d.is_empty() { format!("▸ {n}") } else { format!("▸ {n} {d}") }).unwrap_or_default();
+        if !blocked && (!tool.is_empty() || !subs.is_empty()) {
+            b.text_over(ix, bottom, &fit(&tool, iw.saturating_sub(width(&subs))), rgb(mix(color, theme::WHITE, 0.45)), 0);
+            b.text_over(ix + iw as i32 - width(&subs) as i32, bottom, &subs, rgb(theme::VIOLET), 0);
+            bottom -= 1;
+        }
+    }
+    if let Some(s) = card.screen {
+        let rows = (bottom - y).max(0) as usize;
+        let lines = if blocked { question(s, rows) } else { latest(s, rows, p.kind != Kind::Other) };
+        let shade = if blocked { 0.95 } else { 0.68 };
+        for (i, row) in lines.into_iter().enumerate() {
+            screen_line(b, ix, y + 1 + i as i32, iw, row, shade);
+        }
+    }
+}
+
+fn border(b: &mut Buffer, r: Rect, card: &Card, line: Rgb, attrs: u16) {
+    let blocked = card.info.status == Status::Blocked;
+    let [tl, tr, bl, br, hz, vt] = if blocked { ['╔', '╗', '╚', '╝', '═', '║'] } else { ['╭', '╮', '╰', '╯', '─', '│'] };
+    let (w, h) = (r.w as i32, r.h as i32);
+    let around = 2 * (w + h) - 4;
+    // Clockwise from the top left corner.
+    for i in 0..around {
+        let (dx, dy) = if i < w {
+            (i, 0)
+        } else if i < w + h - 1 {
+            (w - 1, i - w + 1)
+        } else if i < 2 * w + h - 2 {
+            (2 * w + h - 3 - i, h - 1)
+        } else {
+            (0, around - i)
+        };
+        let ch = match (dx, dy) {
+            (0, 0) => tl,
+            (0, d) if d == h - 1 => bl,
+            (d, 0) if d == w - 1 => tr,
+            (d, e) if d == w - 1 && e == h - 1 => br,
+            (_, 0) => hz,
+            (_, d) if d == h - 1 => hz,
+            _ => vt,
+        };
+        let mut c = line;
+        if let Some(at) = card.comet {
+            // Two lights with a tail, chasing each other.
+            for head in [at, at + 0.5] {
+                let behind = (head.fract() * around as f32 - i as f32).rem_euclid(around as f32);
+                let glow = (1.0 - behind / (around as f32 * 0.22)).max(0.0);
+                c = mix(c, mix(status_color(card.info.status), theme::WHITE, glow * 0.8), glow * glow);
+            }
+        }
+        b.text_over(r.x as i32 + dx, r.y as i32 + dy, ch.encode_utf8(&mut [0; 4]), rgb(c), attrs);
+    }
+}
+
+/// `claude:api` loses its first half before its second: that is what tells agents apart.
+fn short_name(name: &str, max: usize) -> String {
+    match name.split_once(':') {
+        Some((_, place)) if width(name) > max && !place.is_empty() => fit(place, max),
+        _ => fit(name, max),
+    }
+}
+
+/// The activity history as a bar graph, newest at the right.
+fn wave(b: &mut Buffer, x: i32, y: i32, w: usize, rows: i32, card: &Card, color: Rgb) {
+    let Some(a) = card.activity else { return };
+    let n = a.bars.len();
+    for i in 0..w.min(n) {
+        let v = a.bars[n - w.min(n) + i];
+        let level = level(v) * rows as f32;
+        let fresh = i as f32 / w as f32;
+        for row in 0..rows {
+            let part = (level - row as f32).clamp(0.0, 1.0);
+            let ch = if part <= 0.0 && row == 0 { '▁' } else if part <= 0.0 { continue } else { BARS[((part * 8.0) as usize).min(7)] };
+            let c = scale(mix(color, theme::WHITE, 0.35 * part * fresh), 0.3 + 0.7 * fresh * (0.35 + 0.65 * part));
+            b.text_over(x + i as i32, y - row, ch.encode_utf8(&mut [0; 4]), rgb(c), 0);
+        }
+    }
+}
+
+/// 0..1 for characters per beat; logarithmic, since agents whisper and builds scream.
+pub fn level(chars: f32) -> f32 {
+    ((1.0 + chars).ln() / (1.0f32 + 4000.0).ln()).min(1.0)
+}
+
+fn is_blank(row: &Row) -> bool {
+    row.iter().all(|c| c.ch == ' ' || c.ch == '\0')
+}
+
+fn string(row: &Row) -> String {
+    row.iter().filter(|c| c.ch != '\0').map(|c| c.ch).collect()
+}
+
+/// The last lines with something on them. Agents keep an input box at the bottom, framed
+/// by rules; the news is above it.
+fn latest(s: &Screen, n: usize, agent: bool) -> Vec<&Row> {
+    let mut end = s.lines.len();
+    if agent {
+        let rules: Vec<usize> = (0..s.lines.len()).filter(|&i| is_rule(&string(&s.lines[i]))).collect();
+        if let [.., first, last] = rules[..] {
+            let below = s.lines[last..].iter().filter(|r| !is_blank(r)).count();
+            if last - first < 12 && below < 8 {
+                end = first;
+            }
+        }
+    }
+    let mut v: Vec<&Row> = s.lines[..end].iter().rev().filter(|r| !is_blank(r)).take(n).collect();
+    v.reverse();
+    v
+}
+
+/// What a blocked agent wants to know: the dialog below the last rule.
+fn question(s: &Screen, n: usize) -> Vec<&Row> {
+    let start = s.lines.iter().rposition(|r| is_rule(&string(r))).map_or(0, |i| i + 1);
+    let v: Vec<&Row> = s.lines[start..].iter().filter(|r| !is_blank(r) && !string(r).to_lowercase().contains("esc to cancel")).take(n).collect();
+    if v.is_empty() {
+        latest(s, n, false)
+    } else {
+        v
+    }
+}
+
+fn screen_line(b: &mut Buffer, x: i32, y: i32, w: usize, row: &Row, shade: f32) {
+    let indent = row.iter().take_while(|c| c.ch == ' ').count();
+    for (i, c) in row.iter().skip(indent).take(w).enumerate() {
+        if c.ch == '\0' || c.ch == ' ' {
+            continue;
+        }
+        let fg = match c.fg {
+            Color::Default => (205, 215, 230),
+            Color::Idx(i) => xterm(i),
+            Color::Rgb(r, g, b) => (r, g, b),
+        };
+        // Black text on a colored ground would vanish without its ground.
+        let fg = if (fg.0 as u16 + fg.1 as u16 + fg.2 as u16) < 180 { mix(fg, (205, 215, 230), 0.6) } else { fg };
+        if width(c.ch.encode_utf8(&mut [0; 4])) + i <= w {
+            b.text_over(x + i as i32, y, c.ch.encode_utf8(&mut [0; 4]), rgb(scale(fg, shade)), c.attrs & attr::BOLD);
+        }
+    }
+}

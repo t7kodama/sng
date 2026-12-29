@@ -1,0 +1,83 @@
+//! Calling the human when they are looking elsewhere, and the clipboard.
+
+use crate::config::Notify;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Bytes that make the user's terminal ask for attention.
+pub fn alert(how: Notify, message: &str) -> Vec<u8> {
+    match how {
+        Notify::Off => Vec::new(),
+        Notify::Bell => b"\x07".to_vec(),
+        Notify::Desktop => {
+            let clean: String = message.chars().filter(|c| !c.is_control()).collect();
+            format!("\x07\x1b]9;sng: {clean}\x1b\\").into_bytes()
+        }
+    }
+}
+
+/// Bytes that hand a text to the clipboard of the user's terminal.
+pub fn osc52(text: &str) -> Vec<u8> {
+    format!("\x1b]52;c;{}\x1b\\", base64(text.as_bytes())).into_bytes()
+}
+
+fn base64(data: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    data.chunks(3)
+        .flat_map(|c| {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            (0..4).map(move |i| if i <= c.len() { ABC[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' })
+        })
+        .collect()
+}
+
+/// Not every terminal supports OSC 52, so also use the system's own clipboard tool when
+/// this is a local session. Failures are fine: the terminal has probably done it.
+pub fn copy_natively(text: String) {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let has = |v: &str| std::env::var_os(v).is_some();
+    let tool: &[&str] = if cfg!(target_os = "macos") {
+        &["pbcopy"]
+    } else if cfg!(windows) {
+        &["clip.exe"]
+    } else if has("WAYLAND_DISPLAY") {
+        &["wl-copy"]
+    } else if has("DISPLAY") {
+        &["xclip", "-selection", "clipboard"]
+    } else {
+        return;
+    };
+    let mut cmd = Command::new(tool[0]);
+    cmd.args(&tool[1..]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    std::thread::spawn(move || {
+        let Ok(mut child) = cmd.spawn() else { return };
+        // clip.exe reads UTF-16 when it starts with a byte order mark.
+        let data: Vec<u8> = if cfg!(windows) { std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect() } else { text.into_bytes() };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&data);
+        }
+        let _ = child.wait();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Notify;
+
+    #[test]
+    fn messages_cannot_smuggle_control_sequences() {
+        let s = String::from_utf8(alert(Notify::Desktop, "evil\x1b]52;c;AAAA\x07\nname needs you")).unwrap();
+        assert_eq!(s, "\x07\x1b]9;sng: evil]52;c;AAAAname needs you\x1b\\");
+        assert_eq!(alert(Notify::Bell, "x"), b"\x07");
+        assert!(alert(Notify::Off, "x").is_empty());
+    }
+
+    #[test]
+    fn clipboard_text_is_encoded() {
+        assert_eq!(osc52("hi 日"), b"\x1b]52;c;aGkg5pel\x1b\\");
+        assert_eq!(osc52("a"), b"\x1b]52;c;YQ==\x1b\\");
+    }
+}

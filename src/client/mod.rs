@@ -1,2 +1,10 @@
 //! The visible half.
+pub mod app;
 pub mod conn;
+pub mod dialog;
+pub mod keys;
+pub mod notify;
+pub mod termview;
+pub mod theme;
+pub mod top;
+pub mod world;

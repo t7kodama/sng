@@ -1,5 +1,6 @@
 //! A real server process in a throwaway directory, and a client that speaks to it.
 #![allow(dead_code)]
+pub mod terminal;
 use sng::proto::*;
 use sng::transport::{self, Stream};
 use std::collections::HashMap;

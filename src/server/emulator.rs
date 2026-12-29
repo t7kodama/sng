@@ -223,7 +223,8 @@ impl Emulator {
 fn convert(c: &TermCell) -> Cell {
     let f = c.flags;
     if f.contains(Flags::WIDE_CHAR_SPACER) {
-        return Cell { ch: '\0', bg: convert_color(c.bg), ..Cell::default() };
+        let attrs = if f.contains(Flags::WRAPLINE) { attr::WRAPPED } else { 0 };
+        return Cell { ch: '\0', bg: convert_color(c.bg), attrs, ..Cell::default() };
     }
     let mut attrs = 0;
     for (flag, bit) in [
@@ -238,6 +239,9 @@ fn convert(c: &TermCell) -> Cell {
         if f.contains(flag) {
             attrs |= bit;
         }
+    }
+    if f.contains(Flags::WRAPLINE) {
+        attrs |= attr::WRAPPED;
     }
     if f.intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE) {
         attrs |= attr::UNDERLINE;
@@ -422,6 +426,15 @@ mod tests {
         assert_eq!((r[0].fg, r[0].bg, r[0].attrs), (Color::Idx(1), Color::Rgb(1, 2, 3), attr::BOLD));
         assert_eq!(r[1].attrs, attr::REVERSE);
         assert_eq!(r.len(), 4, "colored blanks are not trimmed");
+    }
+
+    #[test]
+    fn wrapped_rows_are_marked() {
+        let mut e = emu(4, 3);
+        e.feed(b"abcdef\r\nxy");
+        let v = e.view();
+        assert_ne!(v.lines[0][3].attrs & attr::WRAPPED, 0);
+        assert_eq!(v.lines[1][1].attrs & attr::WRAPPED, 0);
     }
 
     #[test]
