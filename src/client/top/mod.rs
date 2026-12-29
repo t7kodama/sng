@@ -482,8 +482,8 @@ impl Top {
             facts.push((format!("OLDEST {}", crate::cli::duration(ms)), mix(theme::AMBER, theme::RED, heat)));
         }
         let agents = world.state.panes.iter().filter(|p| p.kind != Kind::Other).count();
-        if agents > 0 {
-            facts.push((format!("LOAD {}%", world.count(Status::Working) * 100 / agents), theme::CYAN));
+        if let Some(load) = (world.count(Status::Working) * 100).checked_div(agents) {
+            facts.push((format!("LOAD {load}%"), theme::CYAN));
         }
         facts.push((format!("{} ch/s", thousands(world.total_rate() as u64)), theme::WHITE));
         if self.ops.flow {

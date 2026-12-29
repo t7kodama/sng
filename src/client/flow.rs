@@ -15,7 +15,7 @@ pub const SILENCE: Duration = Duration::from_millis(500);
 /// Nobody reads a new screen faster than this; such keys were meant for the last one.
 pub const GUARD: Duration = Duration::from_millis(500);
 /// A run of keys ends with a pause of this length.
-const PAUSE: Duration = Duration::from_millis(250);
+const PAUSE: Duration = Duration::from_millis(400);
 /// A request has to last this long before the screen changes for it.
 const WAKE: Duration = Duration::from_millis(300);
 /// How long hands have to be off the top screen before it may be replaced.
@@ -352,7 +352,7 @@ mod tests {
             s.wait(100);
             assert!(!s.key(), "one run of keys, started too early to be an answer");
         }
-        s.wait(260);
+        s.wait(410);
         assert!(s.key(), "after a pause it is a new thought");
         s.wait(50);
         assert!(s.key());

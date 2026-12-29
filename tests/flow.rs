@@ -215,6 +215,49 @@ fn asked(screen: &[String]) -> Option<(String, String)> {
     (settled && screen[0].contains("FLOW")).then(|| (who.to_string(), step.trim().to_string()))
 }
 
+/// A capital letter of its own for every agent: a single stray one gives itself away.
+fn mark(who: &str) -> char {
+    (b'A' + who.trim_start_matches("agent").parse::<u8>().unwrap()) as char
+}
+
+/// Hands on the keyboard, eyes on the screen. The hands go on for a moment after the
+/// screen has changed; then the eyes have noticed, and they stop.
+struct Operator<'a> {
+    t: &'a Terminal,
+    who: String,
+    changed: Option<Instant>,
+}
+
+impl Operator<'_> {
+    const NOTICES: Duration = Duration::from_millis(450);
+
+    /// Lets time pass; false once the change has been noticed.
+    fn pause(&mut self, ms: u64) -> bool {
+        let until = Instant::now() + Duration::from_millis(ms);
+        loop {
+            // The band names the current one first.
+            let current: String = self.t.screen()[0].chars().take(24).collect();
+            if self.changed.is_none() && !current.contains(&format!(" {} ", self.who)) {
+                self.changed = Some(Instant::now());
+            }
+            if self.changed.is_some_and(|c| c.elapsed() > Self::NOTICES) {
+                return false;
+            }
+            if Instant::now() >= until {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    fn type_out(&mut self, text: &str) -> bool {
+        text.chars().all(|c| {
+            self.t.keys(&c.to_string());
+            self.pause(12)
+        })
+    }
+}
+
 /// Twenty agents keep asking. The operator answers whoever is on screen with the name and
 /// step they read there. Whatever reaches the wrong agent shows up in the log.
 fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
@@ -249,27 +292,15 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
         }
         // Reading takes a person longer than the guard after a switch.
         std::thread::sleep(Duration::from_millis(520));
-        // Hands go on for a moment after the screen has changed, but the eyes notice.
-        let mut changed: Option<Instant> = None;
-        let mut type_out = |text: &str| {
-            for ch in text.chars() {
-                if changed.is_none() && !t.screen()[0].chars().take(24).collect::<String>().contains(&format!(" {} ", now.0)) {
-                    changed = Some(Instant::now());
-                }
-                if changed.is_some_and(|c| c.elapsed() > Duration::from_millis(450)) {
-                    return;
-                }
-                t.keys(&ch.to_string());
-                std::thread::sleep(Duration::from_millis(12));
-            }
-        };
-        type_out(&format!("{}-{}\r", now.0, now.1));
+        let mut hands = Operator { t: &t, who: now.0.clone(), changed: None };
+        hands.type_out(&format!("{}-{}\r", now.0, now.1));
         sent = Instant::now();
         if impatient {
-            // Goes on typing, thinking they are still with the same agent.
-            for k in 0..rng.below(6) {
-                std::thread::sleep(Duration::from_millis(40 + rng.below(700) as u64));
-                type_out(&format!("<{}.{k}>", now.0));
+            // Has more to say to the same agent, with pauses to think.
+            for _ in 0..rng.below(6) {
+                if !hands.pause(40 + rng.below(700) as u64) || !hands.type_out(&mark(&now.0).to_string().repeat(8)) {
+                    break;
+                }
             }
             sent = Instant::now();
         }
@@ -282,9 +313,7 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
         let [who, step, what] = line.split('|').collect::<Vec<_>>()[..] else { panic!("{line}") };
         assert!(what.ends_with(&format!("{who}-{step}")), "wrong or damaged answer: {line}");
         // Extra typing may only have reached the one it was meant for.
-        for part in what.split('<').skip(1) {
-            assert!(part.starts_with(who), "misdelivered: {line}");
-        }
+        assert!(what.chars().all(|c| !c.is_ascii_uppercase() || c == mark(who)), "misdelivered: {line}");
     }
     let lost: Vec<&String> = given.iter().filter(|g| !told.iter().any(|t| t.ends_with(g.as_str()))).collect();
     assert!(lost.is_empty(), "never arrived: {lost:?}\n{told:#?}");

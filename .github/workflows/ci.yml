@@ -7,22 +7,30 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --all-targets --workspace -- -D warnings
+
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --no-fail-fast
       - run: cargo build --release
+        if: always()
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: sng-${{ runner.os }}-${{ runner.arch }}
           path: |
             target/release/sng
             target/release/sng.exe
-          if-no-files-found: error
