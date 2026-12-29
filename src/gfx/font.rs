@@ -44,9 +44,12 @@ pub fn draw(p: &mut Pixels, x: i32, y: i32, scale: usize, text: &str, at: impl F
                     for sx in 0..scale {
                         let (px, py) = (x + ((i * 6 + gx) * scale + sx) as i32, y + (gy * scale + sy) as i32);
                         // Keep letters readable on top of the disk.
-                        let under = p.get(px, py);
-                        p.add(px, py, dim(under, -0.7));
-                        p.add(px, py, at(i, gx, gy));
+                        let ink = at(i, gx, gy);
+                        if ink != [0.0; 3] {
+                            let under = p.get(px, py);
+                            p.add(px, py, dim(under, -0.7));
+                            p.add(px, py, ink);
+                        }
                     }
                 }
             }

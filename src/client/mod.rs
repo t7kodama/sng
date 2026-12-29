@@ -7,4 +7,5 @@ pub mod notify;
 pub mod termview;
 pub mod theme;
 pub mod top;
+pub mod transition;
 pub mod world;

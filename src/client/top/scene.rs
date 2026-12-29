@@ -50,7 +50,7 @@ struct Comet {
 
 const COMET: f32 = 0.40;
 /// When the intro turns from gathering to the flash, and when it is over.
-const FLASH: f32 = 0.62;
+pub const FLASH: f32 = 0.62;
 pub const INTRO: f32 = 2.9;
 
 pub struct Scene {
@@ -117,7 +117,7 @@ impl Scene {
         }
 
         let active = world.count(Status::Working) as f32;
-        let goal = 0.16 + 0.84 * (level(world.total_rate() / 10.0) * 0.85 + active * 0.05).min(1.0);
+        let goal = 0.30 + 0.70 * (level(world.total_rate() / 10.0) * 0.85 + active * 0.05).min(1.0);
         self.energy += (goal - self.energy) * (1.0 - (-dt * 1.6).exp());
         self.kick *= (-dt * 2.2).exp();
         self.spin += dt * (0.55 + 1.25 * self.energy + self.kick);
@@ -176,8 +176,9 @@ impl Scene {
         (x, y * 2.0)
     }
 
-    fn path(&self, from: (f32, f32)) -> Option<Path> {
-        self.hole.as_ref().map(|h| Path::new(h, from.0, from.1))
+    fn path(&mut self, from: (f32, f32)) -> Option<Path> {
+        let hole = self.hole.as_ref()?;
+        Some(Path::new(hole, from.0, from.1).varied(self.rng.unit(), self.rng.unit()))
     }
 
     fn wave(&mut self, x: f32, y: f32, color: Rgb, strength: f32, speed: f32, life: f32) {
@@ -282,7 +283,7 @@ impl Scene {
 
         self.sky.draw_stars(&mut p, self.hole.as_ref(), speed);
         let blocked = world.count(Status::Blocked) > 0;
-        if blocked {
+        if blocked && lit >= 1.0 {
             self.alarm(&mut p);
         }
         if let Some(hole) = &self.hole {
@@ -331,7 +332,7 @@ impl Scene {
         p.show(b);
         if limits.drops > 0 && lit >= 1.0 {
             let color = if blocked { (190, 60, 110) } else { (40, 170, 220) };
-            self.sky.draw_rain(b, &p, self.time, color);
+            self.sky.draw_rain(b, &p, self.hole.as_ref(), self.time, color);
         }
         self.flow.draw_glyphs(b);
         self.pixels = p;

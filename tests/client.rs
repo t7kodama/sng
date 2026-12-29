@@ -35,6 +35,17 @@ fn click_opens_the_terminal_and_logo_returns() {
 }
 
 #[test]
+fn input_during_dive_reaches_the_pane() {
+    for s in all_levels() {
+        new_agent(&s, "alpha", "echo inside alpha; exec cat");
+        let t = Terminal::open(&s, 100, 30);
+        t.wait_text("alpha");
+        t.keys("1typed at once\r");
+        t.wait("the echo", |l| l[2].starts_with("typed at once"));
+    }
+}
+
+#[test]
 fn number_keys_open_and_switch() {
     let s = quiet();
     new_agent(&s, "alpha", "echo inside alpha; exec cat");

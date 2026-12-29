@@ -49,7 +49,7 @@ impl Hud {
         // A gauge for the show, but an honest one: it follows how many agents work and
         // how much they write.
         let active = world.count(Status::Working) as f32;
-        let push = active * 0.42 + level(world.total_rate() / 10.0) * 1.6 + world.state.panes.len() as f32 * 0.03;
+        let push = active * 0.22 + level(world.total_rate() / 10.0) * 0.60 + world.state.panes.len() as f32 * 0.02;
         let goal = 100.0 * (1.0 - (-push).exp()) * 0.999;
         self.index += (goal - self.index) * (1.0 - (-dt * 1.2).exp());
     }

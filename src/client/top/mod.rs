@@ -248,8 +248,11 @@ impl Top {
             let y = if self.alive() { b.h as i32 * 4 / 5 } else { b.h as i32 / 2 };
             b.text_over((b.w as i32 - width(s) as i32) / 2, y, s, rgb(theme::WHITE), attr::BOLD);
         }
-        self.header(world, b);
-        self.footer(world, b);
+        // The opening begins in the dark.
+        if self.scene.intro.is_none_or(|t| t > scene::FLASH + 0.5) || !self.alive() {
+            self.header(world, b);
+            self.footer(world, b);
+        }
     }
 
     fn draw_card(&mut self, i: usize, world: &World, b: &mut Buffer) {
@@ -607,6 +610,33 @@ mod tests {
         }
         seen.insert(t.selected(&w).unwrap());
         assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
+    fn frames_fit_the_budget() {
+        // A large window, a dozen busy agents, everything on.
+        let w = world(12);
+        let mut t = Top::new(Fx::Max);
+        let mut b = Buffer::new(200, 50);
+        let mut painter = crate::gfx::buffer::Painter::new(crate::gfx::buffer::Depth::True);
+        let mut bytes = 0;
+        let mut spent = std::time::Duration::ZERO;
+        const N: u32 = 40;
+        for i in 0..20 + N {
+            let start = std::time::Instant::now();
+            t.update(1.0 / 30.0, &w, (200, 50));
+            t.draw(&w, &mut b);
+            let out = painter.present(&b, None, 3);
+            if i >= 20 {
+                spent += start.elapsed();
+                bytes += out.len();
+            }
+        }
+        let each = spent / N;
+        println!("{each:?} and {} bytes per frame", bytes / N as usize);
+        // 8 ms in a release build; tests run almost unoptimized and next to each other.
+        let limit = if cfg!(debug_assertions) { 60 } else { 8 };
+        assert!(each.as_millis() < limit, "{each:?}");
     }
 
     #[test]

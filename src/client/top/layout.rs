@@ -44,7 +44,7 @@ fn beside(n: usize, area: Rect, side: u16, (w, h): (u16, u16), cols: usize) -> L
         return Layout { cards: Vec::new(), per_page: per_row.max(1) };
     }
     let rows = n.div_ceil(per_row) as u16;
-    let gap = ((area.h - rows * h) / (rows + 1)).min(3);
+    let gap = ((area.h - rows * h) / (rows + 1)).min(5);
     let top = area.y + (area.h - rows * h - (rows - 1) * gap) / 2;
     let spare = side - 1 - (cols as u16 * (w + 1) - 1);
     let cards = (0..n)

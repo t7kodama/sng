@@ -15,19 +15,28 @@ pub struct Path {
     cx: f32,
     cy: f32,
     end: f32,
+    /// Radians it circles the hole on its way.
+    twist: f32,
 }
 
 impl Path {
     pub fn new(hole: &Hole, x: f32, y: f32) -> Path {
         let (dx, dy) = (x - hole.cx, y - hole.cy);
-        Path { r: (dx * dx + dy * dy).sqrt(), angle: dy.atan2(dx), cx: hole.cx, cy: hole.cy, end: hole.shadow() * 1.25 }
+        Path { r: (dx * dx + dy * dy).sqrt(), angle: dy.atan2(dx), cx: hole.cx, cy: hole.cy, end: hole.shadow() * 1.25, twist: 3.4 }
+    }
+
+    /// The same fall with a different ending, so that not everything ends in one spot.
+    pub fn varied(mut self, a: f32, b: f32) -> Path {
+        self.twist = 1.6 + 4.4 * a;
+        self.end *= 0.95 + 0.75 * b;
+        self
     }
 
     /// Position at `t` (0 at the card, 1 at the horizon).
     pub fn at(&self, t: f32) -> (f32, f32) {
         let fall = t.powf(1.55);
         let r = self.r + (self.end - self.r) * fall;
-        let a = self.angle - 3.4 * t.powf(3.2);
+        let a = self.angle - self.twist * t.powf(3.2);
         // Sinks into the plane of the disk.
         let flat = 1.0 - 0.80 * t.powf(1.8);
         (self.cx + a.cos() * r, self.cy + a.sin() * r * flat)
@@ -143,6 +152,8 @@ pub fn channel(p: &mut Pixels, path: &Path, time: f32, level: f32, color: Light,
             let wave = ((t * 5.0 - time * (0.5 + 1.1 * level)).rem_euclid(1.0) - 0.5).abs() * 2.0;
             0.035 + 0.05 * level + 0.34 * level * wave.powi(10)
         };
+        // Lost in the glow of the disk before it gets there.
+        let c = c * ((0.86 - t) / 0.35).clamp(0.0, 1.0);
         if c > 0.0 {
             p.streak(from, to, dim(color, c), dim(color, c));
         }

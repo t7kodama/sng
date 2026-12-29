@@ -36,7 +36,7 @@ pub struct Config {
     /// The key that starts a command inside a terminal. Press it twice to send it.
     pub prefix: String,
     pub fx: Fx,
-    /// Frames per second of the top screen.
+    /// Frames per second of the top screen. 0: 15, 30 or 60, depending on `fx`.
     pub fps: u32,
     /// Play the opening when `sng` starts.
     pub intro: bool,
@@ -55,7 +55,7 @@ impl Default for Config {
         Config {
             prefix: "ctrl+b".into(),
             fx: Fx::High,
-            fps: 30,
+            fps: 0,
             intro: true,
             notify: Notify::Desktop,
             claude_hooks: true,
@@ -67,6 +67,15 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn frame_rate(&self, fx: Fx) -> f32 {
+        match (self.fps, fx) {
+            (0, Fx::Off | Fx::Low) => 15.0,
+            (0, Fx::High) => 30.0,
+            (0, Fx::Max) => 60.0,
+            (n, _) => n.clamp(5, 120) as f32,
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Config, String> {
         toml::from_str(text).map_err(|e| e.to_string())
     }

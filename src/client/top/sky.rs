@@ -82,18 +82,21 @@ impl Sky {
                 let (x0, y0, _) = at((s.r - tail).max(0.0));
                 p.streak((x0, y0), (x, y), [0.0; 3], dim(c, 0.8));
             } else {
-                p.splat(x, y, c);
+                p.spark(x, y, c);
             }
         }
     }
 
     /// Characters go straight into the cells; they keep away from the light of the core.
-    pub fn draw_rain(&self, b: &mut Buffer, p: &Pixels, time: f32, color: Rgb) {
+    pub fn draw_rain(&self, b: &mut Buffer, p: &Pixels, hole: Option<&Hole>, time: f32, color: Rgb) {
         for d in &self.drops {
             for i in 0..d.len {
                 let y = d.y as i32 - i as i32;
-                if y < 0 || y >= b.h as i32 || d.x >= b.w {
+                if y < super::HEADER as i32 || y >= b.h as i32 || d.x >= b.w {
                     continue;
+                }
+                if hole.is_some_and(|h| h.distance(d.x as f32, y as f32 * 2.0) < 1.6) {
+                    continue; // nothing comes out of there
                 }
                 let behind = p.get(d.x as i32, y * 2);
                 let glare = behind[0].max(behind[1]).max(behind[2]);
@@ -105,7 +108,7 @@ impl Sky {
                 let g = KANA[((d.seed ^ (y as u32).wrapping_mul(0x9E37_79B1) ^ slot.wrapping_mul((i as u32 % 3 == 0) as u32 * 0x85EB_CA6B)) >> 7) as usize % KANA.len()];
                 let fade = 1.0 - i as f32 / d.len as f32;
                 let c = if i == 0 { mix(color, (255, 255, 255), 0.5) } else { color };
-                let strength = if i == 0 { 0.62 } else { 0.05 + 0.27 * fade * fade };
+                let strength = if i == 0 { 0.75 } else { 0.07 + 0.36 * fade * fade };
                 b.text_over(d.x as i32, y, g.encode_utf8(&mut [0; 4]), rgb(scale(c, strength * (1.0 - glare * 4.0))), 0);
             }
         }

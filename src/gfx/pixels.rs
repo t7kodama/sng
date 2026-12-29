@@ -62,6 +62,14 @@ impl Pixels {
         }
     }
 
+    /// Like `splat`, but gathered in the nearest pixel: small and crisp.
+    pub fn spark(&mut self, x: f32, y: f32, c: Light) {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let sharp = |f: f32| f * f * f / (f * f * f + (1.0 - f).powi(3));
+        let (fx, fy) = (sharp(x - x.floor()), sharp(y - y.floor()));
+        self.splat(x.floor() + fx + 0.5, y.floor() + fy + 0.5, c);
+    }
+
     /// A line that fades from `a` (light `from`) to `b` (light `to`).
     pub fn streak(&mut self, a: (f32, f32), b: (f32, f32), from: Light, to: Light) {
         let len = (b.0 - a.0).abs().max((b.1 - a.1).abs());

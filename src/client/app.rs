@@ -9,6 +9,7 @@ use super::notify;
 use super::termview::{Act, TermView};
 use super::theme::{self, rgb};
 use super::top::{Hit, Top};
+use super::transition::Transition;
 use super::world::World;
 use crate::config::{Config, Fx};
 use crate::gfx::buffer::{width, Buffer, Depth, Painter, Style};
@@ -44,6 +45,9 @@ struct App {
     top: Top,
     /// The terminal on screen; `None` is the top screen.
     term: Option<TermView>,
+    transition: Option<Transition>,
+    /// The terminal's side of a transition; the last terminal while surfacing.
+    other: Buffer,
     dialog: Option<Dialog>,
     prefixed: Option<Instant>,
     toast: Option<(String, theme::Rgb, Instant)>,
@@ -93,6 +97,8 @@ pub fn run(config: Config) -> Result<()> {
         size,
         world: World::default(),
         term: None,
+        transition: None,
+        other: Buffer::new(0, 0),
         dialog: None,
         prefixed: None,
         toast: None,
@@ -237,6 +243,7 @@ impl App {
         let mut slow = 0.0f32;
         let mut last = Instant::now();
         let mut due = last;
+        let mut drawn = last;
         while self.quit.is_none() {
             let now = Instant::now();
             let timeout = if self.animated() || self.dirty { due.saturating_duration_since(now) } else { Duration::from_millis(250) };
@@ -269,7 +276,7 @@ impl App {
             if self.prefixed.is_some_and(|t| t.elapsed() > HINT) {
                 self.dirty = true;
             }
-            if self.term.is_none() {
+            if self.term.is_none() || self.transition.is_some() {
                 self.top.update(dt.min(0.25), &self.world, self.size);
             }
             if writing || now < due || !(self.dirty || self.animated()) {
@@ -280,11 +287,19 @@ impl App {
             }
             let cursor = self.draw(&mut frame);
             // On a terminal that struggles, ignore ever larger color changes.
-            let tolerance = if self.term.is_some() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
+            let tolerance = if self.term.is_some() && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
             let mut bytes = painter.present(&frame, cursor, tolerance);
             bytes.append(&mut self.extra);
             self.dirty = false;
-            due = now + if self.term.is_some() { Duration::from_millis(8) } else { Duration::from_secs_f32(1.0 / self.config.fps.clamp(5, 120) as f32) };
+            if let Some(t) = &mut self.transition {
+                t.advance(now.duration_since(drawn).as_secs_f32().min(0.05));
+                if t.done() {
+                    self.transition = None;
+                }
+                self.dirty = true;
+            }
+            drawn = now;
+            due = now + if self.term.is_some() || self.transition.is_some() { Duration::from_millis(8) } else { Duration::from_secs_f32(1.0 / self.config.frame_rate(self.top.fx())) };
             if !bytes.is_empty() {
                 writing = frames.send(bytes).is_ok();
             }
@@ -297,6 +312,18 @@ impl App {
     }
 
     fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
+        if let Some(mut t) = self.transition.take() {
+            if let Some(term) = &mut self.term {
+                if (self.other.w, self.other.h) != (b.w, b.h) {
+                    self.other = Buffer::new(b.w, b.h);
+                }
+                term.draw(&self.world, &mut self.other);
+            }
+            self.top.draw(&self.world, b);
+            t.draw(&self.other, b);
+            self.transition = Some(t);
+            return None;
+        }
         let mut cursor = match &mut self.term {
             Some(t) => {
                 let c = t.draw(&self.world, b);
@@ -443,6 +470,10 @@ impl App {
 
     fn open_tab(&mut self, tab: TabId, pane: PaneId) -> Result<()> {
         self.top.select(pane);
+        // Switching between terminals is not a dive.
+        if self.term.is_none() {
+            self.transition = self.top.card(pane).filter(|_| self.top.alive()).map(Transition::dive);
+        }
         self.term = Some(TermView::new(tab));
         self.dirty = true;
         self.send(ClientMsg::Focus { pane })?;
@@ -450,7 +481,13 @@ impl App {
     }
 
     fn close_term(&mut self) -> Result<()> {
-        self.term = None;
+        if let (Some(mut term), true) = (self.term.take(), self.top.alive()) {
+            self.top.update(0.0, &self.world, self.size);
+            self.other = Buffer::new(self.size.0, self.size.1);
+            term.draw(&self.world, &mut self.other);
+            let card = term.focus(&self.world).and_then(|p| self.top.card(p));
+            self.transition = card.map(Transition::surface);
+        }
         self.dirty = true;
         self.tell_view()
     }
