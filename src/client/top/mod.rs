@@ -192,6 +192,10 @@ impl Top {
         let (w, h) = self.size;
         let area = Rect { x: 0, y: HEADER.min(h), w, h: h.saturating_sub(HEADER + FOOTER) };
         let mut order: Vec<(usize, PaneId)> = world.order().into_iter().enumerate().map(|(i, id)| (i + 1, id)).collect();
+        // Who waits must be on screen at any size: between the cards, or else below them.
+        let everyone = layout::arrange(order.len(), area);
+        let middle = middle_room(&everyone.cards, self.size, 96).is_some();
+        let area = if middle || area.h < layout::QUEUE_ROWS * 2 { area } else { Rect { h: area.h - layout::QUEUE_ROWS, ..area } };
         let per_page = layout::arrange(order.len(), area).per_page.max(1);
         self.pages = order.len().div_ceil(per_page).max(1);
         self.page = self.page.min(self.pages - 1);
@@ -342,27 +346,11 @@ impl Top {
             return;
         }
         let (cx, cy, shadow) = hole::Hole::geometry(b.w as usize, b.h as usize * 2);
-        let screen = b.w;
-        let free = |y0: u16, y1: u16| {
-            let mut span = (1, screen.saturating_sub(1));
-            for (_, _, r) in self.cards.iter().filter(|c| c.2.y < y1 && c.2.y + c.2.h > y0) {
-                if ((r.x + r.w / 2) as f32) <= cx {
-                    span.0 = span.0.max(r.x + r.w + 2);
-                } else {
-                    span.1 = span.1.min(r.x.saturating_sub(2));
-                }
-            }
-            span
-        };
-        // Symmetric around the core.
-        let centered = |(x0, x1): (u16, u16), max: u16| {
-            let half = (cx as u16).saturating_sub(x0).min(x1.saturating_sub(cx as u16)).min(max / 2);
-            (cx as u16 - half, half * 2)
-        };
+        let rects: Vec<Rect> = self.cards.iter().map(|c| c.2).collect();
 
         let top_rows = ((cy - shadow * 2.0) / 2.0) as i32 - HEADER as i32;
         let text = format!("{:.1}%", self.scene.hud.index);
-        let (x, w) = centered(free(HEADER, HEADER + 6), 44);
+        let (x, w) = gap(&rects, b.w, (HEADER, HEADER + 6), 44);
         if self.alive() && top_rows >= 5 && w as usize >= font::width(&text) + 2 {
             let label = "SINGULARITY INDEX";
             b.text_over(x as i32 + (w as i32 - label.len() as i32) / 2, HEADER as i32, label, rgb(theme::SLATE), 0);
@@ -370,15 +358,13 @@ impl Top {
             digits(b, gx, HEADER as i32 + 1, &text);
         }
 
-        let y0 = ((cy + shadow * 1.75) / 2.0) as u16 + 1;
-        let y1 = b.h.saturating_sub(FOOTER + 1);
+        let (y0, y1) = below_core((b.w, b.h));
         let rows = y1.saturating_sub(y0);
-        let (x, w) = centered(free(y0, y1), 64);
+        let (x, w) = gap(&rects, b.w, (y0, y1), 64);
         if !self.ops.queue.is_empty() || self.ops.flow {
             // Who waits matters more than who did what. Above the skyline if there is
             // room for both; and if the middle is taken, below everyone.
-            let r = if rows >= 4 && w >= 40 {
-                let (x, w) = centered(free(y0, y1), 96);
+            let r = if let Some(Rect { x, w, .. }) = middle_room(&rects, (b.w, b.h), 96) {
                 let bars = if self.alive() && rows >= 12 { 4 } else { 0 };
                 if bars > 0 {
                     self.scene.hud.draw_total(b, Rect { x: x + w / 6, y: y1 - 3, w: w * 2 / 3, h: 3 });
@@ -574,6 +560,33 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// The free columns between the cards on both sides in some rows, symmetric around the core.
+fn gap(cards: &[Rect], screen: u16, (y0, y1): (u16, u16), max: u16) -> (u16, u16) {
+    let (mut x0, mut x1, cx) = (1, screen.saturating_sub(1), screen / 2);
+    for r in cards.iter().filter(|r| r.y < y1 && r.y + r.h > y0) {
+        if r.x + r.w / 2 <= cx {
+            x0 = x0.max(r.x + r.w + 2);
+        } else {
+            x1 = x1.min(r.x.saturating_sub(2));
+        }
+    }
+    let half = cx.saturating_sub(x0).min(x1.saturating_sub(cx)).min(max / 2);
+    (cx - half, half * 2)
+}
+
+/// The rows between the core and the footer.
+fn below_core((w, h): (u16, u16)) -> (u16, u16) {
+    let (_, cy, shadow) = hole::Hole::geometry(w as usize, h as usize * 2);
+    (((cy + shadow * 1.75) / 2.0) as u16 + 1, h.saturating_sub(FOOTER + 1))
+}
+
+/// Where the queue fits below the core, between the cards.
+fn middle_room(cards: &[Rect], size: (u16, u16), max: u16) -> Option<Rect> {
+    let (y0, y1) = below_core(size);
+    let (x, w) = gap(cards, size.0, (y0, y1), max);
+    (y1.saturating_sub(y0) >= 4 && w >= 40).then(|| Rect { x, y: y0, w, h: y1 - y0 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,7 +602,7 @@ mod tests {
             p.tool = Some(("Edit".into(), "日本語のファイル名.rs".into()));
             p.subagents = (0..p.id % 4).map(|i| Subagent { id: i.to_string(), kind: "Explore".into() }).collect();
         }
-        let tabs = panes.iter().map(|p| TabInfo { id: p.tab, root: Node::Leaf(p.id), focus: p.id, zoom: None }).collect();
+        let tabs = panes.iter().map(|p| TabInfo { id: p.tab, root: Node::Leaf(p.id), focus: p.id, zoom: None, viewers: 0 }).collect();
         w.apply(&ServerMsg::State(State { panes, tabs }));
         for i in 1..=n {
             w.apply(&fake_screen(i, 80, 24, &["● 認証モジュールを読んでいます", "", "  Reading 12 files…", "done"]));
@@ -654,6 +667,22 @@ mod tests {
                     t.turn_page(1);
                 }
                 assert_eq!(found.len(), n as usize, "{cols}x{rows} with {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_waits_is_listed_at_every_usual_size() {
+        for (cols, rows) in [(80, 24), (100, 30), (120, 30), (120, 36), (170, 48), (200, 54), (250, 70)] {
+            for n in [1, 3, 6, 12, 20, 30] {
+                let w = world(n);
+                let mut t = Top::new(Fx::Off);
+                t.ops.queue = (1..=n).collect();
+                let mut b = Buffer::new(cols, rows);
+                t.update(0.1, &w, (cols, rows));
+                t.draw(&w, &mut b);
+                let s = text(&b);
+                assert!(s.contains(&format!("WAITING {n}")), "{cols}x{rows} with {n}:\n{s}");
             }
         }
     }

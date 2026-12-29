@@ -5,7 +5,7 @@
 //! frames instead of a queue of old ones, and keys are never stuck behind drawing.
 use super::conn::Conn;
 use super::dialog::{Candidate, Dialog, Outcome};
-use super::flow::{Flow, Step};
+use super::flow::{Flow, Key, Step};
 use super::keys::is_key;
 use super::notify;
 use super::termview::{Act, FlowBand, TermView};
@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 enum Msg {
     Input(Input),
+    /// So many characters follow that an input method has delivered at once.
+    Commit(usize),
     Server(ServerMsg),
     Gone,
     /// Someone asked the program to end.
@@ -48,8 +50,13 @@ const HOLD: Duration = Duration::from_secs(4);
 /// Shortest time between two clipboard writes by applications.
 const CLIPBOARD_REST: Duration = Duration::from_millis(250);
 
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long a number may wait for its second digit.
 const SECOND_DIGIT: Duration = Duration::from_millis(450);
+/// After a number was taken without a second digit, one may still be on its way.
+const LATE_DIGIT: Duration = Duration::from_millis(1200);
+/// The same after a number that cannot have a second digit: a slip of the finger.
+const EXTRA_DIGIT: Duration = Duration::from_millis(300);
 /// The name in the FLOW band glows this long after a switch.
 const FLASH: Duration = Duration::from_millis(600);
 
@@ -68,6 +75,12 @@ struct App {
     flow: Flow,
     /// A number that may still get a second digit.
     digits: Option<(usize, Instant)>,
+    /// Until when digits are more likely part of a number than meant for the terminal.
+    late: Option<Instant>,
+    /// The frame that shows FLOW's last change is on its way to the terminal.
+    arriving: bool,
+    /// The button went down too early for the pane below; the rest of it goes nowhere.
+    stray_click: bool,
     alerts: notify::Alerts,
     /// The last terminal frame, to slide out when FLOW goes on.
     shown: Buffer,
@@ -147,6 +160,9 @@ pub fn run(config: Config) -> Result<()> {
         next,
         flow: Flow::default(),
         digits: None,
+        late: None,
+        arriving: false,
+        stray_click: false,
         alerts: notify::Alerts::default(),
         shown: Buffer::new(0, 0),
         cwd,
@@ -219,6 +235,12 @@ fn read_input(tx: Sender<Msg>) {
             }
         }
         let batch = if cfg!(windows) { gather_paste(batch.into_iter().map(altgr).collect()) } else { batch };
+        // Input methods hand over a whole text at once, long after it was begun.
+        let composed = |e: &Input| matches!(e, Input::Key(k) if k.kind != KeyEventKind::Release && matches!(k.code, KeyCode::Char(c) if !c.is_ascii()));
+        let chars = batch.iter().filter(|e| composed(e)).count();
+        if chars > 0 && tx.send(Msg::Commit(chars)).is_err() {
+            return;
+        }
         for e in batch {
             if tx.send(Msg::Input(e)).is_err() {
                 return;
@@ -357,6 +379,9 @@ impl App {
                         if let Msg::Written(took) = m {
                             writing = false;
                             slow += (took.as_secs_f32() - slow) * 0.2;
+                            if std::mem::take(&mut self.arriving) {
+                                self.flow.painted(Instant::now());
+                            }
                         } else {
                             self.handle(m)?;
                         }
@@ -390,6 +415,8 @@ impl App {
             if (frame.w, frame.h) != self.size {
                 frame = Buffer::new(self.size.0, self.size.1);
             }
+            // In the middle of a transition the new screen cannot be read yet.
+            let settled = self.transition.is_none();
             let cursor = self.draw(&mut frame);
             #[cfg(debug_assertions)] // for the test of what a crash leaves behind
             if std::env::var_os("SNG_TEST_PANIC").is_some() {
@@ -413,7 +440,10 @@ impl App {
             drawn = now;
             due = now + if self.term.is_some() || self.transition.is_some() { Duration::from_millis(8) } else { Duration::from_secs_f32(1.0 / self.config.frame_rate(self.top.fx())) };
             if !bytes.is_empty() {
+                self.arriving = settled && self.flow.unseen();
                 writing = frames.send(bytes).is_ok();
+            } else if settled {
+                self.flow.painted(now);
             }
         }
         Ok(())
@@ -424,14 +454,20 @@ impl App {
         if let Some((n, _)) = self.digits.filter(|d| now.duration_since(d.1) > SECOND_DIGIT) {
             self.digits = None;
             self.open_index(n)?;
+            self.late = Some(now + LATE_DIGIT);
         }
-        let busy = self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some() || self.transition.is_some();
-        let step = self.flow.tick(now, &self.world, busy);
+        let asked = self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some();
+        let engaged = self.awaited.is_some() || self.transition.is_some() || self.term.as_ref().is_some_and(|t| t.engaged(&self.world));
+        let step = self.flow.tick(now, &self.world, asked || engaged);
+        if step != Step::Stay {
+            self.flow.painting();
+            self.dirty = true;
+        }
         self.follow(step)?;
         self.dirty |= self.flow.switched().is_some_and(|t| now.duration_since(t) < FLASH) && self.term.is_some();
         let queue = self.flow.queue(&self.world);
         if queue.is_empty() {
-            self.alerts.settle();
+            self.alerts.clear();
         } else if self.alerts.due(now) {
             let message = match (&queue[..], self.world.pane(queue[0])) {
                 ([_], Some(p)) => tr("{} needs you", "{} が返事を待っています").replace("{}", &p.name),
@@ -441,7 +477,7 @@ impl App {
             self.dirty = true;
         }
         let world = &self.world;
-        self.top.ops.marks.retain(|m| world.pane(*m).is_some());
+        self.top.ops.marks.retain(|m| world.pane(*m).is_some_and(|p| p.kind != Kind::Other && p.exit_code.is_none()));
         (self.top.ops.queue, self.top.ops.flow, self.top.ops.digits) = (queue, self.flow.on(), self.digits.map(|d| d.0));
         Ok(())
     }
@@ -450,12 +486,24 @@ impl App {
         self.term.is_none() && self.top.alive()
     }
 
+    /// What keeps FLOW from going on, if the human might wonder.
+    fn flow_note(&self) -> Option<(&'static str, theme::Rgb)> {
+        let current = self.flow.current()?;
+        if self.flow.drafting(&self.world) {
+            return Some((tr("✎ not sent yet", "✎ 未送信の文があります"), theme::AMBER));
+        }
+        let alone = self.top.ops.queue.iter().all(|q| *q == current);
+        alone.then_some((tr("nobody else is waiting", "ほかに待ちはありません"), theme::SLATE))
+    }
+
     fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
+        let note = self.flow_note();
         if let Some(t) = &mut self.term {
             t.flow = self.flow.on().then(|| FlowBand {
                 queue: self.top.ops.queue.clone(),
                 flash: self.flow.switched().map_or(0.0, |t| 1.0 - t.elapsed().as_secs_f32() / FLASH.as_secs_f32()).max(0.0),
                 next_key: self.config.next.clone(),
+                note,
             });
         }
         if let Some(mut t) = self.transition.take() {
@@ -531,6 +579,11 @@ impl App {
             Msg::Gone => self.quit = Some("lost the server".into()),
             Msg::Server(m) => self.server(m)?,
             Msg::Input(i) => self.input(i)?,
+            Msg::Commit(n) => {
+                if self.dialog.is_none() && self.held.is_none() && !self.flow.commit(Instant::now(), n, &self.world) {
+                    self.ignored();
+                }
+            }
             Msg::Written(_) => {}
         }
         self.release_held()?;
@@ -614,6 +667,7 @@ impl App {
                 }
                 if std::mem::take(&mut self.open_spawned) {
                     self.awaited = Some(tab);
+                    self.flow.moved_to(pane, Instant::now());
                     self.open_tab(tab, pane)?;
                 } else {
                     self.send(ClientMsg::Focus { pane })?;
@@ -624,11 +678,9 @@ impl App {
                 if let Some(t) = &self.term {
                     if self.world.tab(t.tab).is_some() {
                         self.awaited = None;
-                    } else if self.flow.on() {
-                        // FLOW knows where to go from here.
-                    } else if self.awaited != Some(t.tab) {
+                    } else if self.awaited != Some(t.tab) && !self.flow.on() {
                         self.close_term()?;
-                    }
+                    } // else FLOW knows where to go from here
                 }
             }
             ServerMsg::Screen(u) => {
@@ -642,6 +694,16 @@ impl App {
                 self.announce(pane, &event);
                 self.top.event(pane, &event, &self.world);
                 self.dirty |= self.term.is_none();
+            }
+            ServerMsg::Prompted { sent, left } => {
+                // Who has not got it keeps the mark, for another try.
+                self.top.ops.marks = left.iter().copied().filter(|p| self.world.pane(*p).is_some()).collect();
+                let mut text = tr("sent to {}", "{} 体に送りました").replace("{}", &sent.len().to_string());
+                if !left.is_empty() {
+                    let names: Vec<&str> = left.iter().filter_map(|p| Some(&*self.world.pane(*p)?.name)).collect();
+                    text += &tr(" — not to {}, who is asking something", " — 質問中の {} には送っていません").replace("{}", &names.join(", "));
+                }
+                self.toast(text, if left.is_empty() { theme::GREEN } else { theme::AMBER });
             }
             ServerMsg::Beat(_) => self.dirty |= self.term.is_none(),
             _ => {}
@@ -662,15 +724,25 @@ impl App {
             return;
         }
         let looking = self.window_focused && self.term.as_ref().is_some_and(|t| self.world.tab(t.tab).is_some_and(|t| t.root.contains(pane)));
-        let name = self.world.pane(pane).map_or("an agent", |p| &p.name);
+        let name = self.world.pane(pane).map_or("an agent", |p| &p.name).to_string();
+        let name = &*name;
         let message = match event {
+            Event::Exited { code } if *code != 0 && !looking && self.window_focused => {
+                // Not in line, and not on every screen, but nothing to miss either.
+                return self.toast(tr("{} has failed", "{} が異常終了しました").replace("{}", name), theme::RED);
+            }
             Event::Blocked => tr("{} needs you", "{} が返事を待っています").replace("{}", name),
             Event::Done if !self.window_focused => tr("{} is done", "{} が完了しました").replace("{}", name),
             Event::Exited { code } if *code != 0 && !self.window_focused => tr("{} has failed", "{} が異常終了しました").replace("{}", name),
             _ => return,
         };
-        // In FLOW, whoever calls is shown soon enough.
-        if !looking && !(self.flow.on() && self.window_focused) && self.alerts.call(Instant::now()) {
+        if looking {
+            return;
+        }
+        if self.flow.on() && self.window_focused {
+            // Whoever calls is shown soon enough, unless the human leaves before that.
+            self.alerts.miss();
+        } else if self.alerts.call(Instant::now()) {
             self.extra.extend(notify::alert(self.config.notify, &message));
             self.dirty = true;
         }
@@ -681,11 +753,12 @@ impl App {
     fn tell_view(&mut self) -> Result<()> {
         let area = TermView::area(self.size);
         let tab = self.term.as_ref().map(|t| t.tab);
-        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h, peek: self.flow.on() })
+        let away = !self.window_focused;
+        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h, peek: self.flow.on() || away, away })
     }
 
     fn open(&mut self, pane: PaneId) -> Result<()> {
-        self.flow.moved_to(pane);
+        self.flow.moved_to(pane, Instant::now());
         self.show(pane)
     }
 
@@ -750,9 +823,11 @@ impl App {
         self.digits = None;
         self.dirty = true;
         if n == 0 || n > last {
+            self.toast(tr("there is no number {}", "{} 番はいません").replace("{}", &n.to_string()), theme::AMBER);
             return Ok(());
         }
         if n * 10 > last {
+            self.late = Some(Instant::now() + EXTRA_DIGIT);
             return self.open_index(n);
         }
         self.digits = Some((n, Instant::now()));
@@ -799,7 +874,16 @@ impl App {
         }
     }
 
+    /// Never swallow input without a word.
+    fn ignored(&mut self) {
+        self.toast(tr("that was meant for the last screen — ignored", "切り替え前の操作とみなして無視しました"), theme::AMBER);
+    }
+
     fn flow_next(&mut self) -> Result<()> {
+        if self.flow.early(Instant::now()) {
+            self.ignored();
+            return Ok(());
+        }
         let (step, settled) = self.flow.next(Instant::now(), &self.world);
         if let Some(pane) = settled {
             self.send(ClientMsg::Seen { pane })?;
@@ -844,13 +928,16 @@ impl App {
         if panes.is_empty() {
             panes.extend(self.top.selected(&self.world));
         }
-        // Text sent to a dialog would answer it.
-        panes.retain(|p| self.world.pane(*p).is_some_and(|p| !matches!(p.status, Status::Blocked | Status::Exited)));
-        panes.sort();
+        // Text sent to a dialog would answer it, and to a shell it would be a command.
+        panes.retain(|p| self.world.pane(*p).is_some_and(|p| p.kind != Kind::Other && !matches!(p.status, Status::Blocked | Status::Exited)));
+        let order = self.world.order();
+        let number = |p: &PaneId| order.iter().position(|o| o == p).map_or(0, |i| i + 1);
+        panes.sort_by_key(number);
         if panes.is_empty() {
             self.toast(tr("nobody here can take an instruction right now", "いま指示を受けられるエージェントがいません"), theme::AMBER);
         } else {
-            self.dialog = Some(Dialog::instruct(panes));
+            let names: Vec<String> = panes.iter().filter_map(|p| Some(format!("{} {}", number(p), self.world.pane(*p)?.name))).collect();
+            self.dialog = Some(Dialog::instruct(panes, names.join("  ")));
         }
     }
 
@@ -902,6 +989,8 @@ impl App {
         match a {
             Act::Top => self.close_term(),
             Act::Open(p) => self.open(p),
+            // The second half of a double click would skip one unseen.
+            Act::Next if self.flow.switched().is_some_and(|t| t.elapsed() < DOUBLE_CLICK) => Ok(()),
             Act::Next => self.flow_next(),
             Act::Send(m) => self.send(m),
             Act::Copy(text) => {
@@ -916,31 +1005,43 @@ impl App {
     // ------------------------------------------------------------ input
 
     fn input(&mut self, i: Input) -> Result<()> {
-        let typed = matches!(&i, Input::Paste(_)) || matches!(&i, Input::Key(k) if k.kind != KeyEventKind::Release);
         let now = Instant::now();
-        if typed && self.dialog.is_some() && self.term.is_none() {
-            self.flow.key(now); // hands are busy
+        let key = match &i {
+            Input::Key(k) if k.kind != KeyEventKind::Release => Some(Key::of(k)),
+            Input::Paste(text) => Some(Key::Text(text.chars().count())),
+            _ => None,
+        };
+        if key.is_some() && self.dialog.is_some() {
+            self.flow.touch(now); // hands are busy
         }
-        if typed && self.dialog.is_none() {
+        if let (Some(key), None) = (key, &self.dialog) {
             let prefix = matches!(&i, Input::Key(k) if is_key(k, self.prefix));
             if let Some(h) = &mut self.held {
                 h.inputs.push(i);
                 return Ok(());
             }
             if self.hush.is_some_and(|t| t.elapsed() < QUIET) && !prefix {
-                self.hush = Some(Instant::now());
+                self.hush = Some(now);
                 return Ok(());
             }
             self.hush = None;
-            if self.flow.on() && self.term.is_some() && matches!(&i, Input::Key(k) if is_key(k, self.next)) {
-                (self.prefixed, self.digits) = (None, None);
-                return self.flow_next();
+            let command = prefix || self.prefixed.is_some() || self.digits.is_some();
+            let digit = matches!(&i, Input::Key(k) if matches!(k.code, KeyCode::Char('0'..='9')) && k.modifiers.is_empty());
+            if let Some(until) = self.late.take().filter(|t| now < *t && digit && !command) {
+                self.late = Some(until);
+                self.toast(tr("a late digit — ignored", "遅れて届いた番号とみなして無視しました"), theme::AMBER);
+                return Ok(());
+            }
+            if let (true, Some(_), Input::Key(k)) = (self.flow.on(), &self.term, &i) {
+                if is_key(k, self.next) {
+                    (self.prefixed, self.digits) = (None, None);
+                    // Holding the key down must not run past everyone.
+                    return if k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
+                }
             }
             // Keys for us are no answers; all others have to pass.
-            let command = prefix || self.prefixed.is_some() || self.digits.is_some();
-            if !command && !self.flow.key(now) {
-                // Never swallow keys without a word.
-                self.toast(tr("typed before the switch — ignored", "切り替え前の打鍵は無視しました"), theme::AMBER);
+            if !command && !self.flow.key(now, key, &self.world) {
+                self.ignored();
                 return Ok(());
             }
         }
@@ -950,8 +1051,15 @@ impl App {
                 self.dirty = true;
                 self.tell_view()?;
             }
-            Input::FocusGained => self.window_focused = true,
-            Input::FocusLost => self.window_focused = false,
+            Input::FocusGained => {
+                self.window_focused = true;
+                self.tell_view()?;
+            }
+            Input::FocusLost => {
+                self.window_focused = false;
+                self.alerts.leave(now);
+                self.tell_view()?;
+            }
             Input::Paste(text) => {
                 self.dirty = true;
                 if let Some(d) = &mut self.dialog {
@@ -985,6 +1093,8 @@ impl App {
                 KeyCode::Char(c @ '0'..='9') if k.modifiers.is_empty() => return self.digit(c, n),
                 KeyCode::Enter => return self.open_index(n),
                 KeyCode::Esc => return Ok(()),
+                // Typed without having seen whom it would reach.
+                _ if !is_key(&k, self.prefix) => return self.open_index(n),
                 _ => self.open_index(n)?,
             }
         }
@@ -1022,10 +1132,6 @@ impl App {
                 match &m {
                     ClientMsg::Spawn(_) => self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() }),
                     ClientMsg::Kill { pane } => self.ending = Some(*pane),
-                    ClientMsg::Prompt { panes, .. } => {
-                        self.top.ops.marks.clear();
-                        self.toast(tr("sent to {}", "{} 体に送りました").replace("{}", &panes.len().to_string()), theme::GREEN);
-                    }
                     _ => {}
                 }
                 self.conn.send(&m)?;
@@ -1160,6 +1266,25 @@ impl App {
             }
             return Ok(());
         }
+        let now = Instant::now();
+        let wheel = matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+        let ours = match m.kind {
+            // To an application that follows the mouse, a click can be an answer.
+            MouseEventKind::Down(_) => {
+                self.stray_click = !self.flow.key(now, Key::Other, &self.world);
+                if self.stray_click {
+                    self.ignored();
+                }
+                !self.stray_click
+            }
+            MouseEventKind::Drag(_) => !self.stray_click,
+            MouseEventKind::Up(_) => !std::mem::take(&mut self.stray_click),
+            _ => !(wheel && self.flow.early(now)),
+        };
+        if !ours {
+            return Ok(());
+        }
+        self.flow.touch(now); // hands are busy
         if let Some(t) = &mut self.term {
             let acts = t.mouse(&m, &self.world);
             self.dirty |= !matches!(m.kind, MouseEventKind::Moved);
@@ -1178,7 +1303,6 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.dirty = true;
-                self.flow.key(Instant::now()); // hands are busy
                 match self.top.hit(m.column, m.row) {
                     Some(Hit::Pane(p)) => return self.open(p),
                     Some(Hit::Flow) => return self.toggle_flow(),

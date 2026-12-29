@@ -41,8 +41,6 @@ struct Write {
     data: Vec<u8>,
     /// An answer to a query rather than input.
     reply: bool,
-    /// Hold back this long before writing.
-    wait: Duration,
 }
 
 /// Time between the hangup and the kill: agents save their session when they go.
@@ -99,8 +97,7 @@ impl Pane {
         let mut writer = pair.master.take_writer()?;
         let written = unread.clone();
         thread::Builder::new().name("pty-write".into()).spawn(move || {
-            for Write { data, reply, wait } in queue {
-                thread::sleep(wait);
+            for Write { data, reply } in queue {
                 if reply {
                     written.fetch_sub(data.len(), Ordering::SeqCst);
                 }
@@ -130,7 +127,7 @@ impl Pane {
                             };
                             if !replies.is_empty() && unread.load(Ordering::SeqCst) < MAX_UNREAD {
                                 unread.fetch_add(replies.len(), Ordering::SeqCst);
-                                let _ = input.send(Write { data: replies, reply: true, wait: Duration::ZERO });
+                                let _ = input.send(Write { data: replies, reply: true });
                             }
                             on_signal(Signal::Output);
                         }
@@ -160,12 +157,7 @@ impl Pane {
     }
 
     pub fn write(&self, data: &[u8]) {
-        let _ = self.input.send(Write { data: data.to_vec(), reply: false, wait: Duration::ZERO });
-    }
-
-    /// Writes after everything before it, and a pause.
-    pub fn write_later(&self, data: &[u8], wait: Duration) {
-        let _ = self.input.send(Write { data: data.to_vec(), reply: false, wait });
+        let _ = self.input.send(Write { data: data.to_vec(), reply: false });
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

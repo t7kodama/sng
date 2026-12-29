@@ -53,7 +53,7 @@ impl Server {
     pub fn client(&self) -> Client {
         let mut c = Client::connect(self.path());
         c.send(ClientMsg::Attach);
-        c.send(ClientMsg::View { tab: None, cols: 80, rows: 24, peek: false });
+        c.send(ClientMsg::View { tab: None, cols: 80, rows: 24, peek: false, away: false });
         c
     }
 }

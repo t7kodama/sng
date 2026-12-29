@@ -12,7 +12,8 @@ pub enum HookEvent {
     Prompt,
     ToolStart { name: String, detail: String },
     ToolEnd { ok: bool },
-    NeedsHuman { what: String },
+    /// `again`: a reminder, which says less than the request itself did.
+    NeedsHuman { what: String, again: bool },
     SubagentStart { id: String, kind: String },
     SubagentStop { id: String },
     /// The turn is over; `said` is the gist of the answer.
@@ -70,15 +71,14 @@ pub fn parse(payload: &str) -> Option<HookEvent> {
     let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     Some(match v["hook_event_name"].as_str()? {
         "UserPromptSubmit" => HookEvent::Prompt,
+        // This tool is nothing but a question.
+        "PreToolUse" if v["tool_name"] == "AskUserQuestion" => HookEvent::NeedsHuman { what: request(&v), again: false },
         "PreToolUse" => HookEvent::ToolStart { name: tool_name(&text("tool_name")), detail: tool_detail(&v["tool_input"]) },
         "PostToolUse" => HookEvent::ToolEnd { ok: true },
         "PostToolUseFailure" => HookEvent::ToolEnd { ok: false },
-        "PermissionRequest" => {
-            let (name, detail) = (tool_name(&text("tool_name")), tool_detail(&v["tool_input"]));
-            HookEvent::NeedsHuman { what: if detail.is_empty() { name } else { format!("{name}: {detail}") } }
-        }
+        "PermissionRequest" => HookEvent::NeedsHuman { what: request(&v), again: false },
         "Notification" => match v["notification_type"].as_str()? {
-            "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" => HookEvent::NeedsHuman { what: gist(&text("message")) },
+            "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" => HookEvent::NeedsHuman { what: gist(&text("message")), again: true },
             _ => return None,
         },
         "SubagentStart" => HookEvent::SubagentStart { id: text("agent_id"), kind: text("agent_type") },
@@ -87,6 +87,24 @@ pub fn parse(payload: &str) -> Option<HookEvent> {
         "SessionEnd" => HookEvent::SessionEnd,
         _ => return None,
     })
+}
+
+/// What a tool call asks of the human.
+fn request(v: &serde_json::Value) -> String {
+    let input = &v["tool_input"];
+    if let Some(q) = input["questions"][0]["question"].as_str() {
+        return gist(q);
+    }
+    if let Some(plan) = input["plan"].as_str() {
+        let title = plan.lines().map(gist).find(|l| !l.is_empty()).unwrap_or_default();
+        return format!("Plan: {title}");
+    }
+    let (name, detail) = (tool_name(v["tool_name"].as_str().unwrap_or_default()), tool_detail(input));
+    if detail.is_empty() {
+        name
+    } else {
+        format!("{name}: {detail}")
+    }
 }
 
 /// One line that tells a busy human what an answer is about: the question it ends with,
@@ -199,11 +217,23 @@ mod tests {
         assert_eq!(p(r#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash"}"#), Some(HookEvent::ToolEnd { ok: false }));
         assert_eq!(
             p(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"terraform apply"}}"#),
-            Some(HookEvent::NeedsHuman { what: "Bash: terraform apply".into() })
+            Some(HookEvent::NeedsHuman { what: "Bash: terraform apply".into(), again: false })
+        );
+        assert_eq!(
+            p(r#"{"hook_event_name":"PermissionRequest","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which database?","header":"DB"},{"question":"And the port?"}]}}"#),
+            Some(HookEvent::NeedsHuman { what: "Which database?".into(), again: false })
+        );
+        assert_eq!(
+            p(r###"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which database?"}]}}"###),
+            Some(HookEvent::NeedsHuman { what: "Which database?".into(), again: false })
+        );
+        assert_eq!(
+            p(r###"{"hook_event_name":"PermissionRequest","tool_name":"ExitPlanMode","tool_input":{"plan":"# Move the cache\n\nFirst we…"}}"###),
+            Some(HookEvent::NeedsHuman { what: "Plan: Move the cache".into(), again: false })
         );
         assert_eq!(
             p(r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"}"#),
-            Some(HookEvent::NeedsHuman { what: "Claude needs your permission".into() })
+            Some(HookEvent::NeedsHuman { what: "Claude needs your permission".into(), again: true })
         );
         assert_eq!(
             p(r###"{"hook_event_name":"Stop","last_assistant_message":"## Done\n\nAll **42** tests pass."}"###),

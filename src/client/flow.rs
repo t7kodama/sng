@@ -7,15 +7,29 @@
 use super::world::World;
 use crate::proto::{PaneId, PaneInfo, Status};
 use crate::server::detect::detect;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Without a key for this long, the human has finished answering.
-pub const SILENCE: Duration = Duration::from_millis(500);
+const SILENCE: Duration = Duration::from_millis(500);
+/// With nobody else in line there is no hurry: the human may want to add something.
+const LINGER: Duration = Duration::from_secs(4);
 /// Nobody reads a new screen faster than this; such keys were meant for the last one.
-pub const GUARD: Duration = Duration::from_millis(500);
-/// A run of keys ends with a pause of this length.
+const GUARD: Duration = Duration::from_millis(500);
+/// The longest time to wait for a new screen to be painted.
+const PAINT: Duration = Duration::from_secs(3);
+/// A hasty key or two are over after a pause of this length...
 const PAUSE: Duration = Duration::from_millis(400);
+/// ...but who writes a whole text also stops to think.
+const LONG_PAUSE: Duration = Duration::from_millis(1000);
+const LONG_RUN: usize = 3;
+/// The Enter that belongs to a dropped text may come this much later.
+const TAIL: Duration = Duration::from_secs(3);
+/// Input methods deliver a text at once; nobody composes a character faster than this.
+const COMPOSE: Duration = Duration::from_millis(200);
+/// What was on screen for less than this has not been read.
+const SEEN: Duration = Duration::from_millis(1000);
 /// A request has to last this long before the screen changes for it.
 const WAKE: Duration = Duration::from_millis(300);
 /// How long hands have to be off the top screen before it may be replaced.
@@ -24,6 +38,40 @@ const CALM: Duration = Duration::from_millis(1000);
 const REMIND: Duration = Duration::from_secs(30);
 /// Two reports of the same moment may differ by this much.
 const JITTER: Duration = Duration::from_millis(400);
+
+/// What a key does to the text in an agent's input line, as far as we can tell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    /// So many characters.
+    Text(usize),
+    Submit,
+    Erase,
+    Clear,
+    Cancel,
+    /// Brings back an older text.
+    Recall,
+    Other,
+}
+
+impl Key {
+    pub fn of(k: &KeyEvent) -> Key {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Enter if k.modifiers.is_empty() => Key::Submit,
+            KeyCode::Char('m') if ctrl => Key::Submit,
+            KeyCode::Enter => Key::Text(1), // a line break
+            KeyCode::Char('j' | 'v') if ctrl => Key::Text(1),
+            KeyCode::Char('u' | 'c') if ctrl => Key::Clear,
+            KeyCode::Char('p' | 'r' | 'y') if ctrl => Key::Recall,
+            KeyCode::Char('h') if ctrl => Key::Erase,
+            KeyCode::Char(_) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => Key::Text(1),
+            KeyCode::Backspace => Key::Erase,
+            KeyCode::Up => Key::Recall,
+            KeyCode::Esc => Key::Cancel,
+            _ => Key::Other,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
@@ -37,12 +85,21 @@ pub enum Step {
 pub struct Flow {
     on: bool,
     current: Option<PaneId>,
+    /// The last sign of busy hands.
     last_key: Option<Instant>,
-    /// Something was typed for the current question.
-    answered: bool,
-    switched: Option<Instant>,
-    /// The last key that was kept from a pane it was not meant for.
-    dropped: Option<Instant>,
+    /// When something was sent for the current question.
+    answered: Option<Instant>,
+    /// Characters typed but not sent, for every pane.
+    drafts: HashMap<PaneId, usize>,
+    /// When the current one came on screen, by whatever way.
+    opened: Option<Instant>,
+    /// When the screen last changed without being asked to.
+    moved: Option<Instant>,
+    /// That change has not been painted yet.
+    unseen: bool,
+    /// The last key that was kept from a pane it was not meant for, and how many
+    /// characters have been so in one run.
+    dropped: Option<(Instant, usize)>,
     /// Put off: in which order, for the state since when, and at what time.
     later: HashMap<PaneId, (u64, Instant, Instant)>,
     rank: u64,
@@ -57,11 +114,19 @@ fn since(world: &World, pane: PaneId) -> Option<Instant> {
     world.at.checked_sub(Duration::from_millis(p.since_ms))
 }
 
+fn shows(world: &World, p: &PaneInfo) -> Option<Status> {
+    world.screens.get(&p.id).and_then(|s| detect(&p.kind, &p.title, &s.text()))
+}
+
 /// Whether a pane that counts as working shows a question or the end of its work. The
 /// server waits a little to be sure of that, but the human has seen it.
 fn asks_already(world: &World, p: &PaneInfo) -> bool {
-    let shows = world.screens.get(&p.id).and_then(|s| detect(&p.kind, &p.title, &s.text()));
-    matches!(shows, Some(Status::Blocked | Status::Idle))
+    matches!(shows(world, p), Some(Status::Blocked | Status::Idle))
+}
+
+/// Whether a pane wants a decision, by its state or by its looks.
+fn asks(world: &World, p: &PaneInfo) -> bool {
+    p.status == Status::Blocked || shows(world, p) == Some(Status::Blocked)
 }
 
 pub fn is_waiting(s: Status) -> bool {
@@ -75,7 +140,7 @@ impl Flow {
 
     /// When the screen last changed on its own or by request.
     pub fn switched(&self) -> Option<Instant> {
-        self.switched.filter(|_| self.on)
+        self.opened.filter(|_| self.on)
     }
 
     pub fn current(&self) -> Option<PaneId> {
@@ -117,22 +182,100 @@ impl Flow {
         *self = Flow::default();
     }
 
+    /// Hands are busy with something that is no answer.
+    pub fn touch(&mut self, now: Instant) {
+        self.last_key = Some(now);
+    }
+
+    /// The change that was decided last is about to be painted...
+    pub fn painting(&mut self) {
+        self.unseen = self.moved.is_some();
+    }
+
+    /// ...and now the human can see it.
+    pub fn painted(&mut self, now: Instant) {
+        if std::mem::take(&mut self.unseen) {
+            (self.moved, self.opened) = (Some(now), self.opened.and(Some(now)));
+        }
+    }
+
+    pub fn unseen(&self) -> bool {
+        self.unseen
+    }
+
+    /// Whether the screen has just changed by itself, so that what the hands do now was
+    /// meant for the last one.
+    pub fn early(&self, now: Instant) -> bool {
+        let limit = if self.unseen { PAINT } else { GUARD };
+        self.on && self.moved.is_some_and(|t| now.saturating_duration_since(t) < limit)
+    }
+
+    /// Whether a key at this moment belongs to a run that began too early.
+    fn same_run(&self, now: Instant, k: Key) -> bool {
+        self.dropped.is_some_and(|(t, n)| {
+            let gap = now.saturating_duration_since(t);
+            gap < if n >= LONG_RUN { LONG_PAUSE } else { PAUSE } || (k == Key::Submit && n > 0 && gap < TAIL)
+        })
+    }
+
+    fn drop_key(&mut self, now: Instant, k: Key) -> bool {
+        let run = self.dropped.map_or(0, |d| d.1);
+        self.dropped = Some(match k {
+            Key::Text(n) => (now, run + n),
+            // The end of that text. The next Enter is a new one.
+            Key::Submit => (now, 0),
+            _ => (now, run),
+        });
+        false
+    }
+
+    /// Whether a text that arrives all at once, from an input method, was begun with this
+    /// screen in view. Until then it was invisible to us.
+    pub fn commit(&mut self, now: Instant, chars: usize, world: &World) -> bool {
+        let Some(moved) = self.moved.filter(|t| self.on && self.last_key.is_none_or(|k| k <= *t)) else { return true };
+        let before = COMPOSE * chars as u32 > now.saturating_duration_since(moved);
+        // The first thing a dialog gets is a choice, not a sentence.
+        let astray = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        if before || astray {
+            return self.drop_key(now, Key::Text(chars.max(LONG_RUN)));
+        }
+        true
+    }
+
     /// Notes a key and says whether it may be delivered.
-    pub fn key(&mut self, now: Instant) -> bool {
+    pub fn key(&mut self, now: Instant, k: Key, world: &World) -> bool {
         if !self.on {
             return true;
         }
         // Who begins to type right after a switch still has the last screen in mind, and
         // that is true for all they type until they pause.
-        let early = self.switched.is_some_and(|t| now.duration_since(t) < GUARD);
-        let same_run = self.dropped.is_some_and(|t| now.duration_since(t) < PAUSE);
-        if self.current.is_some() && (early || same_run) {
-            self.dropped = Some(now);
-            return false;
+        if self.early(now) || self.same_run(now, k) {
+            return self.drop_key(now, k);
         }
-        self.last_key = Some(now);
-        self.answered = true;
+        (self.last_key, self.dropped) = (Some(now), None);
+        let Some(p) = self.current.and_then(|c| world.pane(c)) else { return true };
+        // In a split, the keys may go to a neighbor.
+        let target = world.tab(p.tab).map_or(p.id, |t| t.zoom.unwrap_or(t.focus));
+        let draft = self.drafts.entry(target).or_default();
+        let choice = world.pane(target).is_some_and(|t| asks(world, t));
+        match k {
+            _ if choice => {}
+            Key::Text(n) => *draft += n,
+            Key::Erase => *draft = draft.saturating_sub(1),
+            Key::Submit | Key::Clear | Key::Cancel => *draft = 0,
+            Key::Recall => *draft = (*draft).max(1),
+            Key::Other => {}
+        }
+        if target == p.id && (choice || k == Key::Submit) {
+            self.answered = Some(now);
+        }
         true
+    }
+
+    /// Whether a text that has not been sent holds FLOW here.
+    pub fn drafting(&self, world: &World) -> bool {
+        let tab = self.current.and_then(|c| world.pane(c)).and_then(|p| world.tab(p.tab));
+        tab.is_some_and(|t| t.root.panes().iter().any(|p| self.drafts.get(p).is_some_and(|n| *n > 0)))
     }
 
     /// Looks whether it is time to change the screen. `busy`: the human is in a dialog.
@@ -140,31 +283,57 @@ impl Flow {
         if !self.on || busy {
             return Step::Stay;
         }
-        let silent = |d: Duration| self.last_key.is_none_or(|t| now.duration_since(t) >= d);
+        let silent = |d: Duration| self.last_key.is_none_or(|t| now.saturating_duration_since(t) >= d);
         let Some(current) = self.current else {
             let ready = |p: &PaneId| match self.put_off(world, *p) {
-                Some((_, at)) => now.duration_since(at) >= REMIND,
+                Some((_, at)) => now.saturating_duration_since(at) >= REMIND,
                 None => since(world, *p).is_some_and(|s| now.saturating_duration_since(s) >= WAKE),
             };
-            let next = self.queue(world).into_iter().find(ready).filter(|_| silent(CALM));
-            return next.map_or(Step::Stay, |p| self.open(p, now));
+            let next = self.queue(world).into_iter().filter(|p| self.is_free(world, *p)).find(ready).filter(|_| silent(CALM));
+            return next.map_or(Step::Stay, |p| self.by_itself(now, |f| f.open(p, now)));
         };
-        let Some(p) = world.pane(current) else { return self.go_on(now, world) };
+        let Some(p) = world.pane(current) else {
+            return if silent(SILENCE) { self.by_itself(now, |f| f.go_on(now, world)) } else { Step::Stay };
+        };
         if is_waiting(p.status) {
-            // A question that is newer than the last key has not been answered.
-            let fresh = since(world, current).zip(self.last_key).is_some_and(|(s, k)| s > k);
-            self.answered &= !fresh;
+            // A question that is newer than the last answer is still open.
+            self.answered = self.answered.filter(|a| since(world, current).is_none_or(|s| s <= *a));
         }
-        if self.answered && p.status == Status::Working && silent(SILENCE) && !asks_already(world, p) {
+        let patience = if self.upcoming(world).is_some() { SILENCE } else { LINGER };
+        if self.answered.is_some() && p.status == Status::Working && silent(patience) && !self.drafting(world) && !asks_already(world, p) {
             self.handled += 1;
-            return self.go_on(now, world);
+            return self.by_itself(now, |f| f.go_on(now, world));
         }
         Step::Stay
     }
 
+    /// A change that nobody asked for: hands may still be busy with the last screen.
+    fn by_itself(&mut self, now: Instant, change: impl FnOnce(&mut Flow) -> Step) -> Step {
+        let step = change(self);
+        (self.moved, self.dropped) = (Some(now), None);
+        step
+    }
+
+    /// Whether nobody else is looking at a pane right now. The focus in a tab is shared:
+    /// taking such a pane would lead the other one's keys astray.
+    fn is_free(&self, world: &World, pane: PaneId) -> bool {
+        let tab = |p| world.pane(p).map(|p| p.tab);
+        let ours = self.current.and_then(tab);
+        tab(pane).is_some_and(|t| ours == Some(t) || world.tab(t).is_some_and(|t| t.viewers == 0))
+    }
+
+    /// Who comes after the current one.
+    fn upcoming(&self, world: &World) -> Option<PaneId> {
+        self.queue(world).into_iter().find(|p| Some(*p) != self.current && self.is_free(world, *p))
+    }
+
     /// On to the next one by request. Returns the pane that is dealt with by this, if any.
     pub fn next(&mut self, now: Instant, world: &World) -> (Step, Option<PaneId>) {
-        let settled = self.current.filter(|c| world.pane(*c).is_some_and(|p| p.status == Status::Done));
+        if self.early(now) {
+            return (Step::Stay, None); // it was meant for the one that has just gone
+        }
+        let seen = self.opened.is_none_or(|t| now.saturating_duration_since(t) >= SEEN);
+        let settled = self.current.filter(|c| seen && world.pane(*c).is_some_and(|p| p.status == Status::Done));
         if settled.is_none() {
             self.delay(now, world);
         }
@@ -196,29 +365,29 @@ impl Flow {
     }
 
     /// The human went to a pane by themselves.
-    pub fn moved_to(&mut self, pane: PaneId) {
+    pub fn moved_to(&mut self, pane: PaneId, now: Instant) {
         if self.on && self.current != Some(pane) {
             self.history.extend(self.current);
-            (self.current, self.answered) = (Some(pane), false);
+            self.open(pane, now);
         }
     }
 
     fn go_on(&mut self, now: Instant, world: &World) -> Step {
-        let next = self.queue(world).into_iter().find(|p| Some(*p) != self.current);
+        let next = self.upcoming(world);
         self.history.extend(self.current);
         let extra = self.history.len().saturating_sub(100);
         self.history.drain(..extra);
         match next {
             Some(p) => self.open(p, now),
             None => {
-                (self.current, self.answered) = (None, false);
+                (self.current, self.answered, self.opened, self.moved, self.unseen) = (None, None, None, None, false);
                 Step::Rest
             }
         }
     }
 
     fn open(&mut self, p: PaneId, now: Instant) -> Step {
-        (self.current, self.answered, self.switched, self.dropped) = (Some(p), false, Some(now), None);
+        (self.current, self.answered, self.opened, self.moved, self.unseen, self.dropped) = (Some(p), None, Some(now), None, false, None);
         Step::Open(p)
     }
 }
@@ -251,7 +420,7 @@ mod tests {
                     p
                 })
                 .collect();
-            world.state = State { tabs: infos.iter().map(|p| TabInfo { id: p.tab, root: Node::Leaf(p.id), focus: p.id, zoom: None }).collect(), panes: infos };
+            world.state = State { tabs: infos.iter().map(|p| TabInfo { id: p.tab, root: Node::Leaf(p.id), focus: p.id, zoom: None, viewers: 0 }).collect(), panes: infos };
             Sim { flow: Flow::default(), world, now }
         }
 
@@ -273,8 +442,22 @@ mod tests {
             self.flow.tick(self.now, &self.world, false)
         }
 
+        /// Enter: whatever was typed is sent.
         fn key(&mut self) -> bool {
-            self.flow.key(self.now)
+            self.press(Key::Submit)
+        }
+
+        fn press(&mut self, k: Key) -> bool {
+            self.flow.key(self.now, k, &self.world)
+        }
+
+        /// Answers the current one, which goes to work; then FLOW moves by itself.
+        fn answer(&mut self, pane: PaneId) -> Step {
+            self.wait(1000);
+            assert!(self.key());
+            self.becomes(pane, Working);
+            self.wait(600);
+            self.tick()
         }
 
         fn queue(&self) -> Vec<PaneId> {
@@ -314,10 +497,78 @@ mod tests {
         for _ in 0..30 {
             s.wait(200);
             assert_eq!(s.tick(), Step::Stay);
-            assert!(s.key(), "and what is typed still arrives");
+            assert!(s.press(Key::Other), "and what is typed still arrives");
         }
         s.wait(500);
         assert_eq!(s.tick(), Step::Open(2));
+    }
+
+    #[test]
+    fn it_waits_for_an_unsent_message() {
+        // An input method sends nothing while the human composes: silence is not an end.
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1000);
+        s.key();
+        s.becomes(1, Working);
+        s.wait(100);
+        s.press(Key::Text(6));
+        s.wait(20_000);
+        assert_eq!(s.tick(), Step::Stay, "a follow-up is being written");
+        s.key();
+        s.wait(600);
+        assert_eq!(s.tick(), Step::Open(2), "now it is sent");
+    }
+
+    #[test]
+    fn a_draft_can_be_given_up() {
+        for undo in [vec![Key::Cancel], vec![Key::Clear], vec![Key::Erase; 3]] {
+            let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+            s.flow.start(s.now, &s.world);
+            s.wait(1000);
+            s.key();
+            s.becomes(1, Working);
+            s.press(Key::Text(3));
+            undo.iter().for_each(|k| assert!(s.press(*k)));
+            s.wait(600);
+            assert_eq!(s.tick(), Step::Open(2), "{undo:?}");
+        }
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1000);
+        s.key();
+        s.becomes(1, Working);
+        s.press(Key::Recall); // an old message is back in the input line
+        s.wait(5000);
+        assert_eq!(s.tick(), Step::Stay);
+    }
+
+    #[test]
+    fn one_key_answers_a_question() {
+        // With a dialog that is recognized on screen, and with one only a hook told us of.
+        for lines in [&["────────────", " May I?", " ❯ 1. Yes", " Esc to cancel"][..], &["something new"][..]] {
+            let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+            s.world.apply(&crate::client::world::fake_screen(1, 40, 10, lines));
+            s.flow.start(s.now, &s.world);
+            s.wait(1000);
+            assert!(s.press(Key::Text(1)));
+            s.becomes(1, Working);
+            s.world.apply(&crate::client::world::fake_screen(1, 40, 10, &["✻ Pondering…"]));
+            s.wait(600);
+            assert_eq!(s.tick(), Step::Open(2), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn scrolling_is_not_an_answer() {
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1000);
+        s.press(Key::Other);
+        s.flow.touch(s.now);
+        s.becomes(1, Working); // woke up on its own
+        s.wait(9000);
+        assert_eq!(s.tick(), Step::Stay);
     }
 
     #[test]
@@ -348,22 +599,125 @@ mod tests {
     fn typing_that_began_before_the_switch_is_dropped_as_a_whole() {
         let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
         s.flow.start(s.now, &s.world);
+        assert_eq!(s.answer(1), Step::Open(2));
         for _ in 0..12 {
             s.wait(100);
-            assert!(!s.key(), "one run of keys, started too early to be an answer");
+            assert!(!s.press(Key::Text(1)), "one run of keys, started too early to be an answer");
         }
-        s.wait(410);
-        assert!(s.key(), "after a pause it is a new thought");
-        s.wait(50);
-        assert!(s.key());
+        s.wait(700);
+        assert!(!s.press(Key::Text(1)), "whoever writes a whole text has not looked up yet");
+        s.wait(1010);
+        assert!(s.press(Key::Text(1)));
     }
 
     #[test]
-    fn an_answer_after_the_guard_is_taken_at_once() {
-        let mut s = Sim::new(&[(Blocked, 10)]);
+    fn one_hasty_key_is_soon_forgiven() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
         s.flow.start(s.now, &s.world);
-        s.wait(501);
-        assert!(s.key());
+        s.answer(1);
+        s.wait(450);
+        assert!(!s.press(Key::Text(1)));
+        s.wait(410);
+        assert!(s.press(Key::Text(1)));
+    }
+
+    #[test]
+    fn a_sentence_composed_before_the_switch_is_recognized() {
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        // Ten characters at once, 0.9 s after the switch: nobody composes that fast.
+        s.wait(900);
+        assert!(!s.flow.commit(s.now, 10, &s.world));
+        assert!(!s.press(Key::Text(1)));
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.wait(3000);
+        assert!(s.flow.commit(s.now, 10, &s.world) && s.press(Key::Text(1)));
+    }
+
+    #[test]
+    fn a_sentence_is_no_answer_to_a_dialog() {
+        // Composed for the last agent, for longer than we can guess. Its Enter would
+        // approve whatever the next one asks.
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1500);
+        s.flow.next(s.now, &s.world);
+        assert!(s.flow.commit(s.now, 4, &s.world), "went there by hand");
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        assert_eq!(s.answer(1), Step::Open(2));
+        s.wait(6000);
+        assert!(!s.flow.commit(s.now, 4, &s.world));
+        s.wait(2500);
+        assert!(!s.key(), "the Enter that belongs to it");
+        s.wait(500);
+        assert!(s.key(), "a new one");
+        assert!(s.flow.commit(s.now, 4, &s.world), "in a dialog that was touched before, it may be meant");
+    }
+
+    #[test]
+    fn the_guard_begins_when_the_screen_is_there() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.flow.painting();
+        s.wait(900); // a slow line
+        assert!(!s.press(Key::Text(1)));
+        s.flow.painted(s.now);
+        s.wait(450);
+        assert!(!s.press(Key::Text(1)));
+        s.wait(550);
+        assert!(s.press(Key::Text(1)));
+    }
+
+    #[test]
+    fn keys_for_a_neighbor_in_a_split_are_no_answer() {
+        let mut s = Sim::new(&[(Done, 10), (Done, 5), (Shell, 5)]);
+        s.world.state.tabs.pop();
+        s.world.state.panes[2].tab = 100;
+        s.world.state.tabs[0].root = Node::Split { dir: crate::layout::Dir::Right, ratio: 0.5, a: Box::new(Node::Leaf(1)), b: Box::new(Node::Leaf(3)) };
+        s.world.state.tabs[0].focus = 3;
+        s.flow.start_with(1);
+        s.key();
+        s.becomes(1, Working);
+        s.wait(5000);
+        assert_eq!(s.tick(), Step::Stay, "that Enter went to the shell");
+        s.world.state.tabs[0].focus = 1;
+        s.key();
+        s.world.state.tabs[0].focus = 3;
+        s.press(Key::Text(4));
+        s.wait(5000);
+        assert_eq!(s.tick(), Step::Stay, "a command is being typed next door");
+        s.key();
+        s.wait(500);
+        assert_eq!(s.tick(), Step::Open(2));
+    }
+
+    #[test]
+    fn keys_are_understood() {
+        use KeyModifiers as M;
+        let k = |code, m| Key::of(&KeyEvent::new(code, m));
+        assert_eq!(k(KeyCode::Enter, M::NONE), Key::Submit);
+        assert_eq!(k(KeyCode::Enter, M::SHIFT), Key::Text(1));
+        assert_eq!(k(KeyCode::Char('あ'), M::NONE), Key::Text(1));
+        assert_eq!(k(KeyCode::Char('A'), M::SHIFT), Key::Text(1));
+        assert_eq!(k(KeyCode::Char('u'), M::CONTROL), Key::Clear);
+        assert_eq!(k(KeyCode::Up, M::NONE), Key::Recall);
+        assert_eq!(k(KeyCode::PageUp, M::SHIFT), Key::Other);
+        assert_eq!(k(KeyCode::BackTab, M::SHIFT), Key::Other);
+    }
+
+    #[test]
+    fn who_switches_by_hand_may_type_at_once() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        assert!(s.press(Key::Text(1)));
+        s.wait(2000);
+        s.flow.next(s.now, &s.world);
+        assert!(s.press(Key::Text(1)));
     }
 
     #[test]
@@ -386,11 +740,34 @@ mod tests {
     fn next_settles_finished_ones_and_puts_questions_last() {
         let mut s = Sim::new(&[(Blocked, 30), (Done, 20), (Done, 10)]);
         s.flow.start(s.now, &s.world);
+        s.wait(1500);
         assert_eq!(s.flow.next(s.now, &s.world), (Step::Open(2), None), "a question cannot be settled by leaving");
         assert_eq!(s.queue(), [2, 3, 1]);
+        s.wait(1500);
         assert_eq!(s.flow.next(s.now, &s.world), (Step::Open(3), Some(2)), "a finished one is dealt with");
         s.becomes(2, Idle);
+        s.wait(1500);
         assert_eq!(s.flow.next(s.now, &s.world), (Step::Open(1), Some(3)));
+    }
+
+    #[test]
+    fn nobody_is_dismissed_unseen() {
+        // Three quick presses, or a held key: they pass by, but they stay in line.
+        let mut s = Sim::new(&[(Done, 30), (Done, 20), (Done, 10)]);
+        s.flow.start(s.now, &s.world);
+        for _ in 0..7 {
+            s.wait(120);
+            assert_eq!(s.flow.next(s.now, &s.world).1, None);
+        }
+        assert_eq!(s.queue().len(), 3);
+        // A press meant for the one before, just as FLOW moves by itself.
+        let mut s = Sim::new(&[(Done, 30), (Done, 20), (Done, 10)]);
+        s.flow.start(s.now, &s.world);
+        assert_eq!(s.answer(1), Step::Open(2));
+        s.wait(80);
+        assert_eq!(s.flow.next(s.now, &s.world), (Step::Stay, None));
+        s.wait(1500);
+        assert_eq!(s.flow.next(s.now, &s.world), (Step::Open(3), Some(2)));
     }
 
     #[test]
@@ -419,11 +796,11 @@ mod tests {
     fn it_rests_when_nobody_waits_and_wakes_by_itself() {
         let mut s = Sim::new(&[(Blocked, 10), (Working, 50)]);
         s.flow.start(s.now, &s.world);
-        s.wait(1000);
-        s.key();
-        s.becomes(1, Working);
-        s.wait(600);
+        assert_eq!(s.answer(1), Step::Stay, "nobody else waits, so there is no hurry to leave");
+        s.wait(3500);
         assert_eq!(s.tick(), Step::Rest);
+        s.wait(300);
+        assert!(!s.press(Key::Text(1)), "still meant for the agent, not for the top screen");
         s.wait(5000);
         assert_eq!(s.tick(), Step::Stay);
         s.becomes(2, Done);
@@ -438,7 +815,7 @@ mod tests {
         assert_eq!(s.flow.start(s.now, &s.world), Step::Rest);
         s.becomes(1, Done);
         s.wait(400);
-        s.key(); // something on the top screen
+        s.flow.touch(s.now); // something on the top screen
         s.wait(500);
         assert_eq!(s.tick(), Step::Stay);
         assert_eq!(s.flow.tick(s.now + Duration::from_secs(9), &s.world, true), Step::Stay, "a dialog is open");
@@ -479,6 +856,17 @@ mod tests {
         assert_eq!(s.flow.back(s.now, &s.world), Step::Open(2));
         assert_eq!(s.flow.back(s.now, &s.world), Step::Open(1));
         assert_eq!(s.flow.back(s.now, &s.world), Step::Stay);
+    }
+
+    #[test]
+    fn what_someone_else_looks_at_is_left_to_them() {
+        let mut s = Sim::new(&[(Blocked, 30), (Blocked, 20)]);
+        s.world.state.tabs[0].viewers = 1;
+        assert_eq!(s.flow.start(s.now, &s.world), Step::Open(2));
+        s.world.state.tabs[1].viewers = 1; // that is us
+        s.wait(1500);
+        assert_eq!(s.flow.next(s.now, &s.world).0, Step::Rest);
+        assert_eq!(s.queue().len(), 2, "but they are still in line");
     }
 
     #[test]

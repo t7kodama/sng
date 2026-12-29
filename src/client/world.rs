@@ -223,7 +223,7 @@ mod tests {
     fn panes_come_in_tab_order_and_leftovers_are_dropped() {
         let mut w = World::default();
         let pane = |id, tab| fake_pane(id, tab, "x", Status::Idle);
-        let tab = |id, root| TabInfo { id, focus: 1, zoom: None, root };
+        let tab = |id, root| TabInfo { id, focus: 1, zoom: None, viewers: 0, root };
         let mut split = Node::Leaf(3);
         split.split(3, 1, crate::layout::Dir::Right);
         w.apply(&ServerMsg::Beat(vec![Beat { pane: 9, chars: 1, sample: String::new() }]));

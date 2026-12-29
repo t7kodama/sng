@@ -101,6 +101,7 @@ fn next_goes_on_without_an_answer() {
     wait_flow(&t, "bob");
     t.keys(NEXT);
     wait_flow(&t, "cid"); // finished work after questions, but before those put off
+    std::thread::sleep(Duration::from_millis(1100)); // long enough to have read it
     t.keys(NEXT);
     wait_flow(&t, "ann");
     t.keys(&format!("{PREFIX}u"));
@@ -206,6 +207,177 @@ fn one_instruction_for_all_who_are_free() {
     t.wait_gone("✓");
 }
 
+#[test]
+fn an_instruction_names_its_receivers() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("MODE", "finish")]);
+    assert!(c.s.cli(&["new", "--name", "shelly", "--", "cat"]).status.success());
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("DONE 1");
+    t.wait_text("shelly");
+    t.keys("\x1b[C"); // the shell
+    t.keys("i");
+    t.wait_text("nobody here can take an instruction");
+    t.keys("a");
+    t.keys("i");
+    t.wait_text("INSTRUCT 1");
+    t.wait_text("1 ann");
+}
+
+/// Waits until FLOW shows an agent and a person would have read it.
+fn read(t: &Terminal, who: &str) {
+    wait_flow(t, who);
+    std::thread::sleep(Duration::from_millis(650));
+}
+
+#[test]
+fn whoever_was_answered_last_can_be_told_more() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("WORK", "2")]);
+    c.add("bob", &[("MODE", "busy")]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 1");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    // On the top screen, `d` would leave, and `a` and `i` would instruct everyone.
+    std::thread::sleep(Duration::from_millis(1200));
+    t.wait("no hurry", |l| l[0].contains("nobody else is waiting"));
+    for ch in "do".chars() {
+        t.keys(&ch.to_string());
+    }
+    t.wait("the reason for staying", |l| l[0].contains("not sent yet"));
+    std::thread::sleep(Duration::from_millis(5000));
+    t.keys(" it\r");
+    let start = Instant::now();
+    while c.told().len() < 2 && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.told(), ["ann|1|1", "ann|2|do it"]);
+}
+
+#[test]
+fn an_unfinished_message_keeps_the_screen() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("WORK", "3")]);
+    c.add("bob", &[]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 2");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    std::thread::sleep(Duration::from_millis(150));
+    t.keys("also ");
+    std::thread::sleep(Duration::from_millis(1500)); // thinking, or composing
+    t.keys("this\r");
+    read(&t, "bob");
+    t.keys("2\r");
+    let start = Instant::now();
+    while c.told().len() < 3 && start.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut told = c.told();
+    told.sort();
+    assert_eq!(told, ["ann|1|1", "ann|2|also this", "bob|1|2"]);
+}
+
+#[test]
+fn nobody_is_dismissed_unseen() {
+    let c = Crew::new("off", "");
+    for name in ["ann", "bob", "cid", "dan"] {
+        c.add(name, &[("MODE", "finish")]);
+    }
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("DONE 4");
+    t.keys(" ");
+    wait_flow(&t, "ann");
+    for _ in 0..3 {
+        t.keys(NEXT);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    t.keys(&format!("{PREFIX} "));
+    t.wait_text("AGENTS 4");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(t.screen()[0].contains("DONE 4"), "{}", t.screen()[0]);
+}
+
+#[test]
+fn a_late_second_digit_is_no_answer() {
+    let c = Crew::new("off", "");
+    for i in 1..=12 {
+        c.add(&format!("no{i}"), &[]);
+    }
+    let t = Terminal::open(&c.s, 170, 48);
+    t.wait_text("no12");
+    t.keys("1");
+    std::thread::sleep(Duration::from_millis(560));
+    t.keys("2");
+    t.wait_text("late digit");
+    t.wait_inside("no1 wants");
+    std::thread::sleep(Duration::from_millis(1300));
+    t.keys("ok\r");
+    let start = Instant::now();
+    while c.told().is_empty() && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.told(), ["no1|1|ok"]);
+}
+
+#[test]
+fn a_new_agent_started_from_flow_stays_on_screen() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("DELAY", "3"), ("MODE", "ask")]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("AGENTS 1");
+    t.keys(" ");
+    t.wait("armed", |l| l[0].contains("FLOW"));
+    t.keys("n");
+    t.wait_text("Claude Code");
+    t.keys("3"); // a shell
+    t.wait("the shell", |l| l[0].contains("FLOW") && l[1..].iter().any(|x| x.starts_with(['$', '#']) || x.starts_with("sh")));
+    t.keys("echo half");
+    std::thread::sleep(Duration::from_millis(4500)); // ann asks by now
+    assert!(t.screen()[1..].iter().any(|l| l.contains("echo half")), "taken away: {:#?}", t.screen());
+    t.keys(" done\rexit\r");
+    wait_flow(&t, "ann"); // not a dead screen
+}
+
+#[test]
+fn what_another_window_shows_is_not_taken() {
+    // Both would share the focus in that tab, and so their keys.
+    let c = Crew::new("off", "");
+    c.add("ann", &[]);
+    let first = Terminal::open(&c.s, 120, 32);
+    first.wait_text("BLOCKED 1");
+    first.keys("1");
+    first.wait_inside("ann wants");
+    let second = Terminal::open(&c.s, 120, 32);
+    second.wait_text("WAITING 1");
+    second.keys(" ");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(second.screen()[0].contains("AGENTS"), "{}", second.screen()[0]);
+    first.keys("\x1b[O"); // that window loses the focus
+    wait_flow(&second, "ann");
+}
+
+#[test]
+fn a_selection_is_not_torn_away() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[]);
+    c.add("bob", &[]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 2");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    t.keys("\x1b[<0;3;3M"); // the button goes down...
+    t.keys("\x1b[<32;9;3M");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!t.screen().iter().any(|l| l.contains("bob wants")), "in the middle of a drag");
+    t.keys("\x1b[<0;9;3m"); // ...and up
+    wait_flow(&t, "bob");
+}
+
 /// The question on screen: who asks, and for which step.
 fn asked(screen: &[String]) -> Option<(String, String)> {
     let line = screen[1..].iter().find(|l| l.contains(" wants to do step "))?;
@@ -229,7 +401,8 @@ struct Operator<'a> {
 }
 
 impl Operator<'_> {
-    const NOTICES: Duration = Duration::from_millis(450);
+    /// Slow, for someone who looks at the keyboard.
+    const NOTICES: Duration = Duration::from_millis(900);
 
     /// Lets time pass; false once the change has been noticed.
     fn pause(&mut self, ms: u64) -> bool {
@@ -290,16 +463,21 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
             waits.push(sent.elapsed());
         }
         // Reading takes a person longer than the guard after a switch.
-        std::thread::sleep(Duration::from_millis(520));
+        std::thread::sleep(Duration::from_millis(560));
+        if asked(&t.screen()).as_ref() != Some(&now) {
+            continue; // answered by what was typed ahead
+        }
         let mut hands = Operator { t: &t, who: now.0.clone(), changed: None };
         hands.type_out(&format!("{}-{}\r", now.0, now.1));
         sent = Instant::now();
-        if impatient {
-            // Has more to say to the same agent, with pauses to think.
-            for _ in 0..rng.below(6) {
-                if !hands.pause(40 + rng.below(700) as u64) || !hands.type_out(&mark(&now.0).to_string().repeat(8)) {
-                    break;
-                }
+        if impatient && rng.below(6) > 0 {
+            // Has more to say to the same agent, with pauses to think, and sends it.
+            let more = (0..1 + rng.below(4)).all(|_| hands.pause(40 + rng.below(700) as u64) && hands.type_out(&mark(&now.0).to_string().repeat(8)));
+            if more {
+                hands.type_out("\r");
+            } else {
+                // Sees that it was ignored, and starts over.
+                std::thread::sleep(Duration::from_millis(500));
             }
             sent = Instant::now();
         }
@@ -310,7 +488,8 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
     let told = c.told();
     for line in &told {
         let [who, step, what] = line.split('|').collect::<Vec<_>>()[..] else { panic!("{line}") };
-        assert!(what.ends_with(&format!("{who}-{step}")), "wrong or damaged answer: {line}");
+        let more = !what.is_empty() && what.chars().all(|c| c == mark(who));
+        assert!(more || what.ends_with(&format!("{who}-{step}")), "wrong or damaged answer: {line}");
         // Extra typing may only have reached the one it was meant for.
         assert!(what.chars().all(|c| !c.is_ascii_uppercase() || c == mark(who)), "misdelivered: {line}");
     }

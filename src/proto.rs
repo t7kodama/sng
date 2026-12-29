@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Bumped on every incompatible change; client and server must match exactly.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// No legitimate message comes near this; anything larger is a broken peer.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -116,6 +116,8 @@ pub struct TabInfo {
     pub root: Node,
     pub focus: PaneId,
     pub zoom: Option<PaneId>,
+    /// How many clients show it to someone right now.
+    pub viewers: u16,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -219,11 +221,13 @@ pub enum ClientMsg {
     /// What the client shows: a tab, or nothing but the top screen. The size is the area
     /// tabs get either way, so new panes start out right.
     /// A `peek` shows a tab without marking it as seen: going through the waiting ones, a
-    /// finished agent stays in line until it has been dealt with.
-    View { tab: Option<TabId>, cols: u16, rows: u16, peek: bool },
+    /// finished agent stays in line until it has been dealt with. `away`: the window does
+    /// not have the focus, so nobody is typing there.
+    View { tab: Option<TabId>, cols: u16, rows: u16, peek: bool, away: bool },
     Input { pane: PaneId, data: Vec<u8> },
-    /// Pastes a text into each pane and submits it. Agents that show a dialog are left out:
-    /// there it would be an answer.
+    /// Pastes a text into each pane and submits it. Agents that show a dialog are left out,
+    /// because there it would be an answer, and so is everything that is no agent. The
+    /// reply is `Prompted`.
     Prompt { panes: Vec<PaneId>, text: String },
     /// Like `Input`, but not something the human did on purpose: pointer motion, focus.
     Report { pane: PaneId, data: Vec<u8> },
@@ -251,6 +255,8 @@ pub enum ServerMsg {
     Beat(Vec<Beat>),
     Event { pane: PaneId, event: Event },
     Spawned { pane: PaneId, tab: TabId },
+    /// Who got an instruction and who was left out.
+    Prompted { sent: Vec<PaneId>, left: Vec<PaneId> },
     Ok,
     Error(String),
     Bye,

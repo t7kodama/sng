@@ -22,6 +22,8 @@ pub fn alert(how: Notify, message: &str) -> Vec<u8> {
 pub struct Alerts {
     last: Option<Instant>,
     waiting: bool,
+    /// Someone called while FLOW had the human's eyes; not worth a bell until they leave.
+    missed: bool,
 }
 
 const REST: Duration = Duration::from_secs(8);
@@ -44,6 +46,23 @@ impl Alerts {
             (self.waiting, self.last) = (false, Some(now));
         }
         due
+    }
+
+    /// Someone called whom FLOW will show anyway.
+    pub fn miss(&mut self) {
+        self.missed = true;
+    }
+
+    /// The human looks elsewhere: remind them, though not in the very same moment.
+    pub fn leave(&mut self, now: Instant) {
+        if std::mem::take(&mut self.missed) {
+            (self.waiting, self.last) = (true, Some(now));
+        }
+    }
+
+    /// Nobody waits any more.
+    pub fn clear(&mut self) {
+        (self.waiting, self.missed) = (false, false);
     }
 
     /// The human has seen for themselves.
@@ -102,6 +121,21 @@ pub fn copy_natively(text: String) {
 mod tests {
     use super::*;
     use crate::config::Notify;
+
+    #[test]
+    fn who_called_during_flow_is_announced_after_leaving() {
+        let (mut a, t) = (Alerts::default(), Instant::now());
+        a.leave(t);
+        assert!(!a.due(t + REST), "nobody called");
+        a.miss();
+        assert!(!a.due(t + REST), "still looking");
+        a.leave(t);
+        assert!(!a.due(t) && a.due(t + REST) && !a.due(t + REST * 3), "once");
+        a.miss();
+        a.clear();
+        a.leave(t);
+        assert!(!a.due(t + REST));
+    }
 
     #[test]
     fn messages_cannot_smuggle_control_sequences() {

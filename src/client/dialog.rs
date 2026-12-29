@@ -23,7 +23,7 @@ pub enum Dialog {
     Rename { pane: PaneId, name: Field },
     Help { prefix: String, next: String },
     Find(Finder),
-    Instruct { panes: Vec<PaneId>, text: Field },
+    Instruct { panes: Vec<PaneId>, names: String, text: Field },
 }
 
 /// Finds an agent by anything known about it.
@@ -261,7 +261,7 @@ impl Dialog {
             }
             Dialog::Launch(l) => l.key(e),
             Dialog::Find(f) => f.key(e),
-            Dialog::Instruct { panes, text } => {
+            Dialog::Instruct { panes, text, .. } => {
                 if e.code != KeyCode::Enter {
                     text.key(e);
                     return Outcome::Stay;
@@ -279,8 +279,8 @@ impl Dialog {
         Dialog::Find(Finder { rows, query: Field::default(), at: 0, zones: Vec::new() })
     }
 
-    pub fn instruct(panes: Vec<PaneId>) -> Dialog {
-        Dialog::Instruct { panes, text: Field::default() }
+    pub fn instruct(panes: Vec<PaneId>, names: String) -> Dialog {
+        Dialog::Instruct { panes, names, text: Field::default() }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -355,14 +355,16 @@ impl Dialog {
             }
             Dialog::Launch(l) => l.draw(b, plain),
             Dialog::Find(f) => f.draw(b, plain),
-            Dialog::Instruct { panes, text } => {
+            Dialog::Instruct { panes, names, text } => {
                 let title = tr("INSTRUCT {}", "{} 体に指示").replace("{}", &panes.len().to_string());
-                let r = panel(b, 90.min(b.w.saturating_sub(4)), 6, &title, theme::GREEN);
+                let r = panel(b, 90.min(b.w.saturating_sub(4)), 7, &title, theme::GREEN);
                 let w = r.w.saturating_sub(6) as usize;
-                let x = text.draw(b, r.x as i32 + 3, r.y as i32 + 2, w, FIELD);
+                // Whom: the most important thing to know before sending.
+                b.text(r.x as i32 + 3, r.y as i32 + 2, &fit(names, w), Style { fg: rgb(theme::WHITE), ..plain });
+                let x = text.draw(b, r.x as i32 + 3, r.y as i32 + 3, w, FIELD);
                 let hint = tr("enter send to all of them   esc cancel", "enter 全員に送る   esc やめる");
-                b.text(r.x as i32 + 3, r.y as i32 + 4, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
-                cursor(b, x, r.y as i32 + 2)
+                b.text(r.x as i32 + 3, r.y as i32 + 5, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
+                cursor(b, x, r.y as i32 + 3)
             }
         }
     }
@@ -718,7 +720,7 @@ mod tests {
     #[test]
     fn tiny_sizes_never_panic() {
         let dir = tempfile::tempdir().unwrap();
-        for mut d in [launch(dir.path()), Dialog::Help { prefix: "ctrl+b".into(), next: "ctrl+]".into() }, Dialog::instruct(vec![1]), Dialog::find(vec![Candidate { pane: 1, sign: '▲', color: theme::RED, name: "x".into(), about: "日本語".into() }]), Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
+        for mut d in [launch(dir.path()), Dialog::Help { prefix: "ctrl+b".into(), next: "ctrl+]".into() }, Dialog::instruct(vec![1], "x".into()), Dialog::find(vec![Candidate { pane: 1, sign: '▲', color: theme::RED, name: "x".into(), about: "日本語".into() }]), Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
             for w in 0..20 {
                 for h in 0..12 {
                     d.draw(&mut Buffer::new(w, h));

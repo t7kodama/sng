@@ -136,7 +136,7 @@ fn split_shares_the_area() {
     let a = c.spawn(&["cat"]);
     c.until("listed", |c| c.pane(a).is_some());
     let tab = c.pane(a).unwrap().tab;
-    c.send(ClientMsg::View { tab: Some(tab), cols: 81, rows: 20, peek: false });
+    c.send(ClientMsg::View { tab: Some(tab), cols: 81, rows: 20, peek: false, away: false });
     let b = c.spawn_spec(SpawnSpec { argv: vec!["cat".into()], split: Some((a, Dir::Right)), env: std::env::vars().collect(), ..Default::default() });
     c.until("both sized", |c| c.last.get(&a).is_some_and(|u| u.cols == 40) && c.last.get(&b).is_some_and(|u| (u.cols, u.rows) == (40, 20)));
     assert_eq!(c.state.tabs.len(), 1);
@@ -153,14 +153,14 @@ fn unopened_panes_already_have_the_right_size() {
     let s = Server::start();
     let mut c = s.client();
     let p = c.spawn(&["cat"]);
-    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41, peek: false });
+    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41, peek: false, away: false });
     c.until("resized without being opened", |c| c.last.get(&p).is_some_and(|u| (u.cols, u.rows) == (130, 41)));
     // Someone else's open tab is theirs.
     let tab = c.pane(p).unwrap().tab;
     let mut other = s.client();
-    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30, peek: false });
+    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30, peek: false, away: false });
     other.until("resized by the one who looks", |c| c.last.get(&p).is_some_and(|u| u.cols == 90));
-    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41, peek: false });
+    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41, peek: false, away: false });
     std::thread::sleep(Duration::from_millis(500));
     let q = c.spawn(&["cat"]);
     c.until("a later pane", |c| c.last.contains_key(&q));
@@ -358,7 +358,9 @@ printf '\033[?2004h'; rest
 while read x; do
   busy; sleep 0.3
   case "$x" in
-    *ask*) fire '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}'; rest;;
+    *ask*) fire '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}'; rest
+      sleep 0.4; fire '{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"}'; echo reminded;;
+    *mute*) fire '{"hook_event_name":"Stop"}'; rest;;
     *) echo "heard [$x]" | cat -v; fire '{"hook_event_name":"Stop","last_assistant_message":"All green.\n\nShip it?"}'; rest;;
   esac
 done"#,
@@ -382,6 +384,14 @@ fn the_gist_tells_what_an_agent_wants() {
     c.type_in(p, "ask\r");
     c.wait_status(p, Status::Blocked);
     assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build");
+    c.wait_text(p, "reminded");
+    std::thread::sleep(Duration::from_millis(100));
+    c.send(ClientMsg::List);
+    assert!(matches!(c.recv(), ServerMsg::State(_)));
+    assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build", "a reminder says less than the request");
+    c.type_in(p, "mute\r");
+    c.wait_status(p, Status::Done);
+    assert_eq!(c.pane(p).unwrap().gist, "", "an old request says nothing about a new answer");
 }
 
 #[test]
@@ -391,14 +401,24 @@ fn peeking_does_not_mark_as_seen() {
     let p = spawn_finisher(&s, &mut c);
     c.until("listed", |c| c.pane(p).is_some());
     let tab = c.pane(p).unwrap().tab;
-    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true, away: false });
     c.type_in(p, "go\r");
     c.wait_status(p, Status::Done); // although it was on screen the whole time
-    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true, away: false });
     c.send(ClientMsg::List);
     c.until("still waiting", |c| c.pane(p).is_some_and(|p| p.status == Status::Done));
     c.send(ClientMsg::Seen { pane: p });
     c.wait_status(p, Status::Idle);
+}
+
+/// Sends an instruction; returns who got it and who was left out.
+fn prompt(c: &mut Client, panes: Vec<PaneId>, text: &str) -> (Vec<PaneId>, Vec<PaneId>) {
+    c.send(ClientMsg::Prompt { panes, text: text.into() });
+    loop {
+        if let ServerMsg::Prompted { sent, left } = c.recv() {
+            return (sent, left);
+        }
+    }
 }
 
 #[test]
@@ -408,11 +428,10 @@ fn prompt_is_pasted_and_submitted() {
     let p = spawn_finisher(&s, &mut c);
     let cat = c.spawn(&["cat"]);
     std::thread::sleep(Duration::from_millis(300));
-    c.send(ClientMsg::Prompt { panes: vec![p, cat], text: "go on".into() });
+    assert_eq!(prompt(&mut c, vec![p, cat], "go on"), (vec![p], vec![cat]), "to a shell, a text is a command");
     c.wait_text(p, "heard [");
     let heard = c.screens[&p].iter().find(|l| l.contains("heard [")).unwrap().clone();
     assert!(heard.contains("200~go on") && heard.contains("201~"), "as a paste where that is understood: {heard}");
-    c.until("plain where not", |c| c.screens.get(&cat).is_some_and(|s| s.iter().filter(|l| *l == "go on").count() == 2));
 }
 
 #[test]
@@ -422,11 +441,83 @@ fn prompt_spares_agents_that_ask() {
     let p = spawn_finisher(&s, &mut c);
     c.type_in(p, "ask\r");
     c.wait_status(p, Status::Blocked);
-    c.send(ClientMsg::Prompt { panes: vec![p, 999], text: "yes".into() });
-    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(prompt(&mut c, vec![p, 999], "yes"), (vec![], vec![p, 999]));
+    std::thread::sleep(Duration::from_millis(400));
     c.send(ClientMsg::List);
     c.until("an answer to List", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
     assert!(!c.screens[&p].iter().any(|l| l.contains("yes")), "text must never answer a dialog: {:?}", c.screens[&p]);
+}
+
+#[test]
+fn prompt_never_approves_a_question_that_has_just_come_up() {
+    // What is on the screen counts, not what we have noted; and it counts again for the
+    // Enter, which would accept the first choice.
+    let s = Server::with(&[], "claude_hooks = false");
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"rule() { printf -- '────────────\r\n'; }
+dialog() { printf '\033[2J\033[H'; rule; printf ' Run rm -rf?\r\n ❯ 1. Yes\r\n Esc to cancel\r\n'; }
+stty raw -echo
+printf '✻ Working… (esc to interrupt)\r\n'
+if [ "$1" = early ]; then sleep 1; dialog; fi
+dd bs=1 count=1 2>/dev/null >/dev/null
+dialog
+while :; do x=$(dd bs=64 count=1 2>/dev/null | tr '\r' 'E'); printf 'got [%s]\r\n' "$x"; done"#,
+    );
+    let mut c = s.client();
+    let during = c.spawn(&[agent.to_str().unwrap(), "late"]);
+    c.wait_text(during, "Working");
+    assert_eq!(prompt(&mut c, vec![during], "go on"), (vec![], vec![during]));
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(ClientMsg::List);
+    c.until("the dialog", |c| c.pane(during).is_some_and(|p| p.status == Status::Blocked));
+    assert!(!c.screens[&during].iter().any(|l| l.contains('E') && l.contains("got")), "{:?}", c.screens[&during]);
+
+    let before = c.spawn(&[agent.to_str().unwrap(), "early"]);
+    c.wait_text(before, "Run rm -rf?"); // on screen, but not yet noted as a question
+    assert_eq!(prompt(&mut c, vec![before], "go on"), (vec![], vec![before]));
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(ClientMsg::List);
+    c.wait_status(before, Status::Blocked);
+    assert!(!c.screens[&before].iter().any(|l| l.contains("got")), "{:?}", c.screens[&before]);
+}
+
+#[test]
+fn clients_know_what_others_look_at() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sleep", "60"]);
+    c.until("the tab", |c| c.pane(p).is_some());
+    let tab = c.pane(p).unwrap().tab;
+    let viewers = |c: &Client| c.state.tabs.iter().find(|t| t.id == tab).map(|t| t.viewers);
+    let mut other = s.client();
+    let view = |away| ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: false, away };
+    other.send(view(false));
+    c.until("one viewer", |c| viewers(c) == Some(1));
+    other.send(view(true));
+    c.until("nobody at that window", |c| viewers(c) == Some(0));
+    other.send(view(false));
+    c.until("back again", |c| viewers(c) == Some(1));
+    drop(other);
+    c.until("gone", |c| viewers(c) == Some(0));
+}
+
+#[test]
+fn a_peek_is_as_smooth_as_a_look() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.01; done"]);
+    c.until("the tab", |c| c.pane(p).is_some());
+    let tab = c.pane(p).unwrap().tab;
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true, away: false });
+    c.wait_text(p, "20");
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed() < Duration::from_secs(1) {
+        n += matches!(c.recv(), ServerMsg::Screen(_)) as u32;
+    }
+    assert!(n > 30, "{n} updates in a second");
 }
 
 #[test]

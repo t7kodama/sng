@@ -36,6 +36,8 @@ pub struct FlowBand {
     /// 1 right after a switch, fading to 0.
     pub flash: f32,
     pub next_key: String,
+    /// Why FLOW stays, if that needs to be said.
+    pub note: Option<(&'static str, theme::Rgb)>,
 }
 
 pub struct TermView {
@@ -126,6 +128,13 @@ impl TermView {
             Some(t) => t.root.rects(area),
             None => Vec::new(),
         }
+    }
+
+    /// Whether the human is in the middle of something with the mouse, or reads what has
+    /// scrolled by.
+    pub fn engaged(&self, world: &World) -> bool {
+        let back = |p: &(PaneId, Rect)| world.screens.get(&p.0).is_some_and(|s| s.offset > 0);
+        self.drag.is_some() || self.selection.is_some() || self.panes(world).iter().any(back)
     }
 
     pub fn focus(&self, world: &World) -> Option<PaneId> {
@@ -275,6 +284,9 @@ impl TermView {
                 b.text(end, 0, &s, Style { fg: rgb(fg), bg, attrs: 0 });
                 self.band.push((end as u16, (end + w) as u16, act));
             }
+        }
+        if let Some((s, color)) = flow.note.filter(|n| x + width(n.0) as i32 + 2 <= end) {
+            x += b.text(x, 0, &format!(" {s} "), Style { fg: rgb(color), bg, attrs: 0 });
         }
         for (i, p) in rest.iter().enumerate() {
             let s = format!(" {} {} {} ", status_sign(p.status), p.name, duration(p.since_ms + age));
@@ -488,7 +500,7 @@ mod tests {
         root.split(1, 2, Dir::Right);
         world.apply(&ServerMsg::State(State {
             panes: vec![fake_pane(1, 10, "claude:api", Status::Working), fake_pane(2, 10, "sh:api", Status::Shell), fake_pane(3, 11, "codex:web", Status::Blocked)],
-            tabs: vec![TabInfo { id: 10, root, focus: 1, zoom: None }, TabInfo { id: 11, root: Node::Leaf(3), focus: 3, zoom: None }],
+            tabs: vec![TabInfo { id: 10, root, focus: 1, zoom: None, viewers: 0 }, TabInfo { id: 11, root: Node::Leaf(3), focus: 3, zoom: None, viewers: 0 }],
         }));
         let half = (w - 1) / 2;
         world.apply(&fake_screen(1, half, h - 1, &["left pane", "第二行 wide", "https://example.com/very/long"]));
@@ -539,11 +551,12 @@ mod tests {
         let mut w = world(110, 20);
         w.state.panes[1].status = Status::Done;
         let mut v = TermView::new(10);
-        v.flow = Some(FlowBand { queue: vec![3, 1, 2], flash: 0.0, next_key: "ctrl+]".into() });
+        v.flow = Some(FlowBand { queue: vec![3, 1, 2], flash: 0.0, next_key: "ctrl+]".into(), note: Some(("why", theme::AMBER)) });
         let mut b = Buffer::new(110, 20);
         v.draw(&w, &mut b);
         let band = line(&b, 0);
         let at = |s: &str| band.find(s).unwrap_or_else(|| panic!("{s} in {band}"));
+        assert!(at("claude:api") < at("why") && at("why") < at("codex:web"), "{band}");
         assert!(at("claude:api") < at("codex:web") && at("codex:web") < at("sh:api") && at("sh:api") < at("ctrl+] next"));
         let x = b.w - 3;
         assert_eq!(v.mouse(&mouse(Down(MouseButton::Left), x, 0), &w), [Act::Next]);
@@ -558,7 +571,7 @@ mod tests {
         let mut s = w.state.clone();
         for i in 20..40 {
             s.panes.insert(0, fake_pane(i, 100 + i, "claude:some-long-project", Status::Working));
-            s.tabs.insert(0, TabInfo { id: 100 + i, root: Node::Leaf(i), focus: i, zoom: None });
+            s.tabs.insert(0, TabInfo { id: 100 + i, root: Node::Leaf(i), focus: i, zoom: None, viewers: 0 });
         }
         w.apply(&ServerMsg::State(s));
         let mut b = Buffer::new(60, 10);

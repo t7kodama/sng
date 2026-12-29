@@ -94,6 +94,7 @@ struct Client {
     /// The tab on screen, if any.
     tab: Option<TabId>,
     peek: bool,
+    away: bool,
     area: (u16, u16),
     state_version: u64,
     /// Generation of each pane's screen this client has.
@@ -183,7 +184,9 @@ fn accept(shared: Arc<Shared>, listener: Listener) {
                 next += 1;
                 let _ = thread::Builder::new().name("client".into()).spawn(move || {
                     let _ = stream.verify().and_then(|s| serve(&shared, s, id));
-                    shared.core.lock().clients.retain(|c| c.id != id);
+                    let mut core = shared.core.lock();
+                    core.clients.retain(|c| c.id != id);
+                    core.version += 1;
                 });
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -222,7 +225,7 @@ fn serve(shared: &Arc<Shared>, mut stream: Stream, id: u64) -> std::io::Result<(
     })?;
     {
         let mut core = shared.core.lock();
-        core.clients.push(Client { id, tx: tx.clone(), attached: false, tab: None, peek: false, area: (0, 0), state_version: 0, screens: HashMap::new() });
+        core.clients.push(Client { id, tx: tx.clone(), attached: false, tab: None, peek: false, away: false, area: (0, 0), state_version: 0, screens: HashMap::new() });
     }
     while let Some(msg) = read_msg::<ClientMsg>(&mut stream)? {
         let reply = handle(shared, id, msg).unwrap_or_else(|e| Some(ServerMsg::Error(format!("{e:#}"))));
@@ -246,9 +249,13 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
                 c.attached = true;
             }
         }
-        ClientMsg::View { tab, cols, rows, peek } => {
-            if let Some(c) = core.client(client) {
-                (c.tab, c.area, c.peek) = (tab, (cols, rows), peek);
+        ClientMsg::View { tab, cols, rows, peek, away } => {
+            let Some(c) = core.client(client) else { return Ok(None) };
+            let same = (c.tab, c.area) == (tab, (cols, rows));
+            (c.tab, c.area, c.peek, c.away) = (tab, (cols, rows), peek, away);
+            core.version += 1; // others see who looks at what
+            if same && away {
+                return Ok(None); // whoever has the focus now decides the size
             }
             core.area = (cols, rows);
             core.settle_at = Some(Instant::now() + SETTLE);
@@ -277,16 +284,14 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
             slot.pane.write(&data);
         }
         ClientMsg::Prompt { panes, text } => {
-            for slot in panes.iter().filter_map(|p| core.slots.get(p)) {
-                let asking = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
-                if asking || slot.info.exit_code.is_some() {
-                    continue;
+            let tx = core.client(client).map(|c| c.tx.clone());
+            let shared = shared.clone();
+            thread::Builder::new().name("prompt".into()).spawn(move || {
+                let reply = instruct(&shared, panes, &text);
+                if let Some(tx) = tx {
+                    let _ = tx.send(reply);
                 }
-                let modes = slot.pane.emulator().view().modes;
-                slot.pane.write(&crate::client::keys::encode_paste(&text, modes));
-                // Too close to a paste, Enter counts as part of it.
-                slot.pane.write_later(b"\r", Duration::from_millis(150));
-            }
+            })?;
         }
         ClientMsg::Report { pane, data } => {
             if let Some(slot) = core.slots.get(&pane) {
@@ -403,7 +408,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         }
         None => {
             let tab = core.id();
-            core.tabs.push(TabInfo { id: tab, root: crate::layout::Node::Leaf(id), focus: id, zoom: None });
+            core.tabs.push(TabInfo { id: tab, root: crate::layout::Node::Leaf(id), focus: id, zoom: None, viewers: 0 });
             tab
         }
     };
@@ -557,9 +562,23 @@ impl Core {
         }
     }
 
-    fn watched(&self, slot: &Slot) -> bool {
+    /// Whether a pane is on a screen, and whether that counts as having been seen.
+    fn watched(&self, slot: &Slot) -> (bool, bool) {
         let zoomed_out = self.tabs.iter().any(|t| t.id == slot.info.tab && t.zoom.is_some_and(|z| z != slot.info.id));
-        !zoomed_out && self.clients.iter().any(|c| c.tab == Some(slot.info.tab) && !c.peek)
+        let mut shows = self.clients.iter().filter(|c| !zoomed_out && c.tab == Some(slot.info.tab)).peekable();
+        (shows.peek().is_some(), shows.any(|c| !c.peek))
+    }
+
+    /// An agent that would take a text as an instruction: not as the answer to a question,
+    /// and not as a command. Its screen knows first.
+    fn listens(&self, id: PaneId) -> Option<&Slot> {
+        let slot = self.slots.get(&id)?;
+        let noted = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
+        let emu = slot.pane.emulator();
+        let shown = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
+        let asks = noted || shown == Some(Status::Blocked);
+        drop(emu);
+        (!asks && slot.info.kind != Kind::Other && slot.info.exit_code.is_none()).then_some(slot)
     }
 
     fn see_tab(&mut self, tab: TabId) {
@@ -636,7 +655,10 @@ impl Core {
                 slot.info.tool = Some((name.clone(), detail.clone()));
                 Some(Event::ToolStart { name, detail })
             }
-            HookEvent::ToolEnd { ok } => (!ok).then_some(Event::ToolFailed),
+            HookEvent::ToolEnd { ok } => {
+                slot.info.gist.clear();
+                (!ok).then_some(Event::ToolFailed)
+            }
             HookEvent::SubagentStart { id, .. } if slot.gone.contains(&id) => None,
             HookEvent::SubagentStart { id, kind } => {
                 slot.info.subagents.retain(|s| s.id != id);
@@ -656,10 +678,9 @@ impl Core {
                 slot.info.tool = None;
                 None
             }
-            HookEvent::NeedsHuman { what: gist } | HookEvent::Stop { said: gist } => {
-                if !gist.is_empty() {
-                    slot.info.gist = gist;
-                }
+            HookEvent::NeedsHuman { again: true, .. } if !slot.info.gist.is_empty() => None,
+            HookEvent::NeedsHuman { what: gist, .. } | HookEvent::Stop { said: gist } => {
+                slot.info.gist = gist;
                 None
             }
         };
@@ -680,7 +701,11 @@ impl Core {
     }
 
     fn state(&self) -> State {
-        State { panes: self.slots.values().map(|s| s.info.clone()).collect(), tabs: self.tabs.clone() }
+        let mut tabs = self.tabs.clone();
+        for t in &mut tabs {
+            t.viewers = self.clients.iter().filter(|c| c.tab == Some(t.id) && !c.away).count() as u16;
+        }
+        State { panes: self.slots.values().map(|s| s.info.clone()).collect(), tabs }
     }
 
     fn broadcast(&self, pane: PaneId, event: Event) {
@@ -735,7 +760,7 @@ impl Core {
         let mut events = Vec::new();
         let ids: Vec<PaneId> = self.slots.keys().copied().collect();
         for id in ids {
-            let watched = self.watched(&self.slots[&id]);
+            let (shown, seen) = self.watched(&self.slots[&id]);
             let Some(slot) = self.slots.get_mut(&id) else { continue };
             let mut emu = slot.pane.emulator();
             emu.flush_stale_sync();
@@ -753,7 +778,7 @@ impl Core {
                 }
             }
             let fresh = emu.generation() != slot.generation;
-            if fresh && (watched || slot.view.is_none() || now.duration_since(slot.viewed_at) >= PREVIEW) {
+            if fresh && (shown || slot.view.is_none() || now.duration_since(slot.viewed_at) >= PREVIEW) {
                 slot.generation = emu.generation();
                 slot.viewed_at = now;
                 let view = emu.view();
@@ -774,7 +799,7 @@ impl Core {
             if beat && slot.info.exit_code.is_none() && slot.info.kind != Kind::Other {
                 slot.judged_at = now;
                 let screen = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
-                let seen = match (screen, slot.hinted) {
+                let status = match (screen, slot.hinted) {
                     // Busy again, so the question is settled. The hook may have been faster
                     // than the screen, though.
                     (Some(Status::Working), Some(Status::Blocked)) if now.duration_since(slot.hinted_at) > HINT_LEAD => {
@@ -787,7 +812,7 @@ impl Core {
                     _ => screen.or(slot.hinted),
                 };
                 drop(emu);
-                if slot.tracker.observe(seen, watched, now) {
+                if slot.tracker.observe(status, seen, now) {
                     self.version += 1;
                     match slot.tracker.status() {
                         Status::Blocked => events.push((id, Event::Blocked)),
@@ -840,6 +865,38 @@ impl Core {
             }
         }
     }
+}
+
+/// Hands a text to several agents and submits it.
+fn instruct(shared: &Shared, panes: Vec<PaneId>, text: &str) -> ServerMsg {
+    let (mut sent, mut left) = (Vec::new(), Vec::new());
+    {
+        let core = shared.core.lock();
+        for id in panes {
+            match core.listens(id) {
+                Some(slot) => {
+                    let modes = slot.pane.emulator().view().modes;
+                    slot.pane.write(&crate::client::keys::encode_paste(text, modes));
+                    sent.push(id);
+                }
+                None => left.push(id),
+            }
+        }
+    }
+    // Too close to a paste, Enter counts as part of it. In the meantime an agent may have
+    // come up with a question, and Enter would be a yes.
+    thread::sleep(Duration::from_millis(150));
+    let core = shared.core.lock();
+    sent.retain(|id| {
+        let slot = core.listens(*id);
+        if let Some(slot) = slot {
+            slot.pane.write(b"\r");
+        } else {
+            left.push(*id);
+        }
+        slot.is_some()
+    });
+    ServerMsg::Prompted { sent, left }
 }
 
 /// Watches the process trees: which agent runs where, and what it costs.

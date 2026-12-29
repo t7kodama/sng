@@ -5,11 +5,9 @@ use crate::layout::Rect;
 pub struct Layout {
     pub cards: Vec<Rect>,
     pub per_page: usize,
-    /// The cards fill the whole width.
-    pub crowded: bool,
 }
 
-/// Rows kept free below a crowd.
+/// Rows kept free below the cards if the middle has no room for the queue.
 pub const QUEUE_ROWS: u16 = 7;
 
 /// Card sizes, best first.
@@ -18,15 +16,6 @@ const SIZES: [(u16, u16); 7] = [(52, 15), (44, 12), (36, 9), (30, 7), (26, 5), (
 /// Places up to a page of `n` cards. While they fit, they stay at the sides and leave the
 /// middle third to the core.
 pub fn arrange(n: usize, area: Rect) -> Layout {
-    let l = place(n, area);
-    // Without a free middle, the queue gets the rows at the bottom.
-    if l.crowded && area.h >= 20 {
-        return place(n, Rect { h: area.h - QUEUE_ROWS, ..area });
-    }
-    l
-}
-
-fn place(n: usize, area: Rect) -> Layout {
     let side = (area.w - area.w / 3) / 2;
     for (w, h) in SIZES {
         let cols = (side.saturating_sub(1) / (w + 1)) as usize;
@@ -45,7 +34,7 @@ fn place(n: usize, area: Rect) -> Layout {
             Rect { x: area.x + c * w + free * (c + 1) / (cols as u16 + 1), y: area.y + r * h, w, h }
         })
         .collect();
-    Layout { cards, per_page, crowded: true }
+    Layout { cards, per_page }
 }
 
 fn grid(area: Rect, (w, h): (u16, u16)) -> (usize, usize) {
@@ -55,7 +44,7 @@ fn grid(area: Rect, (w, h): (u16, u16)) -> (usize, usize) {
 fn beside(n: usize, area: Rect, side: u16, (w, h): (u16, u16), cols: usize) -> Layout {
     let per_row = cols * 2;
     if n == 0 {
-        return Layout { cards: Vec::new(), per_page: per_row.max(1), crowded: false };
+        return Layout { cards: Vec::new(), per_page: per_row.max(1) };
     }
     let rows = n.div_ceil(per_row) as u16;
     let gap = ((area.h - rows * h) / (rows + 1)).min(5);
@@ -77,7 +66,7 @@ fn beside(n: usize, area: Rect, side: u16, (w, h): (u16, u16), cols: usize) -> L
             Rect { x, y, w, h }
         })
         .collect();
-    Layout { cards, per_page: per_row * ((area.h + 1) / (h + 1)) as usize, crowded: false }
+    Layout { cards, per_page: per_row * ((area.h + 1) / (h + 1)) as usize }
 }
 
 #[cfg(test)]
