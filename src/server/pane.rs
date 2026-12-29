@@ -148,13 +148,17 @@ impl Pane {
         let _ = self.master.lock().resize(size(cols, rows));
     }
 
+    pub fn exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
 
     /// Hangs up, and kills whatever ignores that.
     pub fn kill(&self) {
-        if self.exited.load(Ordering::SeqCst) {
+        if self.exited() {
             return;
         }
         #[cfg(unix)]

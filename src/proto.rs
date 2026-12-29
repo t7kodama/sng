@@ -177,7 +177,7 @@ pub struct Beat {
 pub enum Event {
     Spawned,
     ToolStart { name: String, detail: String },
-    ToolEnd { ok: bool },
+    ToolFailed,
     SubagentStart { kind: String },
     SubagentStop,
     Prompted,
@@ -203,11 +203,14 @@ pub struct SpawnSpec {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
+    // These two keep their place and shape in every version.
     Hello { version: u32 },
+    Stop,
     /// Start receiving state, screens and events.
     Attach,
-    /// The client shows this tab in an area of this size.
-    View { tab: TabId, cols: u16, rows: u16 },
+    /// What the client shows: a tab, or nothing but the top screen. The size is the area
+    /// tabs get either way, so new panes start out right.
+    View { tab: Option<TabId>, cols: u16, rows: u16 },
     Input { pane: PaneId, data: Vec<u8> },
     /// Positive scrolls back into history.
     Scroll { pane: PaneId, lines: i32 },
@@ -223,7 +226,6 @@ pub enum ClientMsg {
     Seen { pane: PaneId },
     List,
     Hook { pane: PaneId, event: HookEvent },
-    Stop,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -92,7 +92,7 @@ pub fn connect(dir: &Path) -> io::Result<Stream> {
     Ok(Stream::Tcp(s))
 }
 
-fn remove_endpoints(dir: &Path) {
+pub fn remove_endpoints(dir: &Path) {
     #[cfg(unix)]
     let _ = std::fs::remove_file(dir.join(UNIX_FILE));
     let _ = std::fs::remove_file(dir.join(TCP_FILE));

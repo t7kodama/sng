@@ -1,0 +1,156 @@
+//! The command line.
+use crate::client::conn::Conn;
+use crate::proto::*;
+use crate::{hooks, paths, server, transport};
+use anyhow::{bail, Context, Result};
+use std::io::Read;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "\
+SINGULARITY — many AI coding agents, one terminal
+
+usage:
+  sng                                   open the singularity (starts the server if needed)
+  sng new [--name N] [--cwd DIR] [-- CMD...]
+                                        start an agent in the background; no CMD: a shell
+  sng ls                                list what is running
+  sng kill ID|NAME                      end one
+  sng stop                              end everything, server included
+  sng help | version
+
+inside, ctrl+b ? shows the keys.";
+
+pub fn main(args: Vec<String>) -> Result<()> {
+    let rest = args.get(1..).unwrap_or_default();
+    match args.first().map(|s| s.as_str()) {
+        None => bail!("not built yet"),
+        Some("new") => new(rest),
+        Some("ls" | "list") => list(),
+        Some("kill") => kill(rest),
+        Some("stop") => stop(),
+        Some("server") => server::run(paths::runtime(), paths::config_file()),
+        Some("hook") => {
+            // Runs inside an agent: whatever goes wrong here is not the agent's problem.
+            let _ = hook();
+            Ok(())
+        }
+        Some("help" | "--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Some("version" | "--version" | "-V") => {
+            println!("sng {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) => bail!("unknown command `{other}`\n\n{HELP}"),
+    }
+}
+
+fn new(args: &[String]) -> Result<()> {
+    let mut spec = SpawnSpec { cwd: std::env::current_dir().ok(), env: environment(), ..Default::default() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" => spec.name = Some(it.next().context("--name needs a value")?.clone()),
+            "--cwd" => {
+                let dir = PathBuf::from(it.next().context("--cwd needs a value")?);
+                spec.cwd = Some(std::env::current_dir().map(|c| c.join(&dir)).unwrap_or(dir));
+            }
+            "--" => {
+                spec.argv = it.cloned().collect();
+                break;
+            }
+            s if s.starts_with('-') => bail!("unknown option `{s}`"),
+            _ => {
+                spec.argv = std::iter::once(a).chain(it).cloned().collect();
+                break;
+            }
+        }
+    }
+    match Conn::open_or_start(&paths::runtime())?.request(ClientMsg::Spawn(spec))? {
+        ServerMsg::Spawned { pane, .. } => println!("{pane}"),
+        m => bail!("unexpected answer: {m:?}"),
+    }
+    Ok(())
+}
+
+/// The environment to start agents with: the one of the shell `sng` was called from.
+pub fn environment() -> Vec<(String, String)> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
+fn state(conn: &mut Conn) -> Result<State> {
+    match conn.request(ClientMsg::List)? {
+        ServerMsg::State(s) => Ok(s),
+        m => bail!("unexpected answer: {m:?}"),
+    }
+}
+
+fn list() -> Result<()> {
+    let Ok(mut conn) = Conn::open(&paths::runtime()) else {
+        println!("nothing is running");
+        return Ok(());
+    };
+    let state = state(&mut conn)?;
+    if state.panes.is_empty() {
+        println!("nothing is running");
+        return Ok(());
+    }
+    println!("{:<4} {:<24} {:<9} {:>6}  DIR", "ID", "NAME", "STATE", "AGE");
+    for p in state.panes {
+        let status = match p.exit_code {
+            Some(c) => format!("exit {c}"),
+            None => format!("{:?}", p.status).to_lowercase(),
+        };
+        println!("{:<4} {:<24} {:<9} {:>6}  {}", p.id, p.name, status, duration(p.age_ms), p.cwd);
+    }
+    Ok(())
+}
+
+/// `42s`, `7m`, `3h`, `2d`.
+pub fn duration(ms: u64) -> String {
+    match ms / 1000 {
+        s @ 0..=59 => format!("{s}s"),
+        s @ 60..=3599 => format!("{}m", s / 60),
+        s @ 3600..=86_399 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+fn kill(args: &[String]) -> Result<()> {
+    let target = args.first().context("which one? `sng ls` shows ids and names")?;
+    let mut conn = Conn::open(&paths::runtime())?;
+    let panes = state(&mut conn)?.panes;
+    let found = panes.iter().find(|p| p.name == *target).or_else(|| panes.iter().find(|p| p.id.to_string() == *target));
+    let pane = found.with_context(|| format!("no agent `{target}`"))?.id;
+    conn.request(ClientMsg::Kill { pane })?;
+    Ok(())
+}
+
+fn stop() -> Result<()> {
+    let Ok(mut stream) = transport::connect(&paths::runtime()) else {
+        println!("nothing is running");
+        return Ok(());
+    };
+    // No handshake, so this also ends a server of another version.
+    write_msg(&mut stream, &ClientMsg::Stop)?;
+    // Wait until it is really gone, so `sng stop && sng` works.
+    let start = Instant::now();
+    while transport::connect(&paths::runtime()).is_ok() {
+        if start.elapsed() > Duration::from_secs(5) {
+            bail!("the server does not stop");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+fn hook() -> Option<()> {
+    let pane = std::env::var("SNG_PANE").ok()?.parse().ok()?;
+    let mut payload = String::new();
+    std::io::stdin().take(8 << 20).read_to_string(&mut payload).ok()?;
+    let event = hooks::parse(&payload)?;
+    let mut conn = Conn::open(&paths::runtime()).ok()?;
+    conn.send(&ClientMsg::Hook { pane, event }).ok()
+}

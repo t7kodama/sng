@@ -12,6 +12,8 @@ pub struct Usage {
     /// Percent of one core.
     pub cpu: f32,
     pub mem: u64,
+    /// Where the agent works; without an agent, where the root process is.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 pub struct Scanner {
@@ -27,7 +29,7 @@ impl Default for Scanner {
 impl Scanner {
     /// Looks at the process trees below the given roots.
     pub fn scan(&mut self, roots: &[(PaneId, u32)]) -> HashMap<PaneId, Usage> {
-        let what = ProcessRefreshKind::nothing().with_cpu().with_memory().with_cmd(UpdateKind::OnlyIfNotSet).without_tasks();
+        let what = ProcessRefreshKind::nothing().with_cpu().with_memory().with_cmd(UpdateKind::OnlyIfNotSet).with_cwd(UpdateKind::Always).without_tasks();
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
         let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
         for (pid, p) in self.sys.processes() {
@@ -45,9 +47,15 @@ impl Scanner {
                     usage.processes += 1;
                     usage.cpu += p.cpu_usage();
                     usage.mem += p.memory();
+                    if usage.cwd.is_none() {
+                        usage.cwd = p.cwd().map(|c| c.to_path_buf());
+                    }
                     if usage.kind.is_none() {
                         let argv: Vec<String> = p.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
                         usage.kind = kind_of_command(&argv).or_else(|| kind_of_command(&[p.name().to_string_lossy().into_owned()]));
+                        if usage.kind.is_some() {
+                            usage.cwd = p.cwd().map(|c| c.to_path_buf()).or(usage.cwd);
+                        }
                     }
                     // Process ids can be reused, so guard against cycles by size.
                     if usage.processes < 10_000 {
@@ -82,7 +90,7 @@ pub fn kind_of_command(argv: &[String]) -> Option<Kind> {
 }
 
 /// File name without directories (of either platform) and executable extensions.
-fn stem(path: &str) -> String {
+pub fn stem(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
     [".exe", ".cmd", ".bat", ".ps1", ".js", ".mjs"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(&name).to_string()
 }
@@ -126,5 +134,6 @@ mod tests {
         assert_eq!(usage[&1].kind, None);
         assert!(usage[&1].processes >= 2, "the shell and its sleep");
         assert!(usage[&1].mem > 0);
+        assert_eq!(usage[&1].cwd, std::env::current_dir().ok());
     }
 }

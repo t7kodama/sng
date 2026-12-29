@@ -1,5 +1,794 @@
 //! The background half: owns every process and its screen, and streams both to clients.
+//!
+//! One lock guards the bookkeeping (`Core`). Reader threads feed the emulators without
+//! it, so a flooding pane cannot hold up the others. A single pump thread looks at what
+//! changed and sends each client the newest state; a client that reads slowly skips
+//! intermediate screens instead of piling them up.
 pub mod detect;
 pub mod emulator;
 pub mod pane;
 pub mod procs;
+pub mod status;
+
+use crate::config::Config;
+use crate::hooks::{self, HookEvent};
+use crate::layout::Rect;
+use crate::proto::*;
+use crate::transport::{self, Listener, Stream};
+use anyhow::{anyhow, bail, Result};
+use emulator::View;
+use pane::{Launch, Pane, Signal};
+use parking_lot::{Condvar, Mutex};
+use status::Tracker;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Shortest time between two rounds of the pump.
+const ROUND: Duration = Duration::from_millis(8);
+/// Panes nobody is looking into are refreshed this often.
+const PREVIEW: Duration = Duration::from_millis(66);
+const BEAT: Duration = Duration::from_millis(100);
+const SCAN: Duration = Duration::from_millis(1500);
+/// Messages a client may fall behind before we start skipping screens for it.
+const QUEUE: usize = 64;
+
+struct Shared {
+    core: Mutex<Core>,
+    wake: Condvar,
+    woken: Mutex<bool>,
+    dir: PathBuf,
+    config_file: PathBuf,
+}
+
+struct Core {
+    slots: BTreeMap<PaneId, Slot>,
+    tabs: Vec<TabInfo>,
+    clients: Vec<Client>,
+    next_id: u32,
+    /// Bumped whenever `State` would come out different.
+    version: u64,
+    /// The area tabs are laid out in.
+    area: (u16, u16),
+    stopping: bool,
+}
+
+struct Slot {
+    info: PaneInfo,
+    pane: Arc<Pane>,
+    launch: Launch,
+    /// Which run of the process this is, so a late exit cannot hit its successor.
+    run: u32,
+    started: Instant,
+    tracker: Tracker,
+    /// Named by us rather than by the user.
+    auto_name: bool,
+    default_shell: bool,
+    /// What hooks last said, for screens that say nothing.
+    hinted: Option<Status>,
+    view: Option<View>,
+    /// For each row, the generation in which it last changed.
+    row_changed: Vec<u64>,
+    generation: u64,
+    viewed_at: Instant,
+    judged_at: Instant,
+}
+
+struct Client {
+    id: u64,
+    tx: SyncSender<ServerMsg>,
+    attached: bool,
+    /// The tab on screen, if any.
+    tab: Option<TabId>,
+    area: (u16, u16),
+    state_version: u64,
+    /// Generation of each pane's screen this client has.
+    screens: HashMap<PaneId, u64>,
+}
+
+/// Runs the server in this process until it is told to stop.
+pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
+    transport::create_private_dir(&dir)?;
+    // The lock lives as long as the process, however it ends.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("server.lock"))?;
+    if lock.try_lock().is_err() {
+        bail!("a server is already running in {}", dir.display());
+    }
+    let listener = transport::bind(&dir, transport::default_kind(&dir))?;
+    let _ = std::env::set_current_dir(crate::paths::home());
+
+    let shared = Arc::new(Shared {
+        core: Mutex::new(Core { slots: BTreeMap::new(), tabs: Vec::new(), clients: Vec::new(), next_id: 1, version: 1, area: (80, 24), stopping: false }),
+        wake: Condvar::new(),
+        woken: Mutex::new(false),
+        dir,
+        config_file,
+    });
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("accept".into()).spawn(move || accept(shared, listener))?;
+    }
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("scan".into()).spawn(move || scan(shared))?;
+    }
+    pump(&shared);
+    shutdown(&shared);
+    drop(lock);
+    Ok(())
+}
+
+fn shutdown(shared: &Shared) {
+    let panes: Vec<Arc<Pane>> = {
+        let core = shared.core.lock();
+        for c in &core.clients {
+            let _ = c.tx.try_send(ServerMsg::Bye);
+        }
+        core.slots.values().map(|s| s.pane.clone()).collect()
+    };
+    for p in &panes {
+        p.kill();
+    }
+    let start = Instant::now();
+    while panes.iter().any(|p| !p.exited()) && start.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    transport::remove_endpoints(&shared.dir);
+    thread::sleep(Duration::from_millis(50)); // let the goodbyes go out
+}
+
+impl Shared {
+    fn poke(&self) {
+        *self.woken.lock() = true;
+        self.wake.notify_one();
+    }
+
+    fn config(&self) -> Config {
+        Config::load(&self.config_file).unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------- connections
+
+fn accept(shared: Arc<Shared>, listener: Listener) {
+    let mut next = 1;
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let shared = shared.clone();
+                let id = next;
+                next += 1;
+                let _ = thread::Builder::new().name("client".into()).spawn(move || {
+                    let _ = serve(&shared, stream, id);
+                    shared.core.lock().clients.retain(|c| c.id != id);
+                });
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn serve(shared: &Arc<Shared>, mut stream: Stream, id: u64) -> std::io::Result<()> {
+    match read_msg(&mut stream)? {
+        Some(ClientMsg::Hello { version: VERSION }) => {}
+        Some(ClientMsg::Hello { version }) => {
+            let e = format!("the running server speaks protocol {VERSION}, this sng speaks {version}; `sng stop` ends the old server and its agents");
+            return write_msg(&mut stream, &ServerMsg::Error(e));
+        }
+        Some(ClientMsg::Stop) => {
+            write_msg(&mut stream, &ServerMsg::Ok)?;
+            shared.core.lock().stopping = true;
+            shared.poke();
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
+    write_msg(&mut stream, &ServerMsg::Welcome { version: VERSION, pid: std::process::id() })?;
+
+    let (tx, rx) = sync_channel::<ServerMsg>(QUEUE);
+    let mut out = stream.try_clone()?;
+    thread::Builder::new().name("client-write".into()).spawn(move || {
+        for m in rx {
+            if write_msg(&mut out, &m).is_err() {
+                break;
+            }
+        }
+        out.close();
+    })?;
+    {
+        let mut core = shared.core.lock();
+        core.clients.push(Client { id, tx: tx.clone(), attached: false, tab: None, area: (0, 0), state_version: 0, screens: HashMap::new() });
+    }
+    while let Some(msg) = read_msg::<ClientMsg>(&mut stream)? {
+        let reply = handle(shared, id, msg).unwrap_or_else(|e| Some(ServerMsg::Error(format!("{e:#}"))));
+        if let Some(reply) = reply {
+            if tx.send(reply).is_err() {
+                break;
+            }
+        }
+        shared.poke();
+    }
+    Ok(())
+}
+
+fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<ServerMsg>> {
+    let mut core = shared.core.lock();
+    let core = &mut *core;
+    match msg {
+        ClientMsg::Hello { .. } => {}
+        ClientMsg::Attach => {
+            if let Some(c) = core.client(client) {
+                c.attached = true;
+            }
+        }
+        ClientMsg::View { tab, cols, rows } => {
+            if let Some(c) = core.client(client) {
+                (c.tab, c.area) = (tab, (cols, rows));
+            }
+            core.area = (cols, rows);
+            if let Some(tab) = tab {
+                core.arrange(tab);
+                core.see_tab(tab);
+            }
+        }
+        ClientMsg::Input { pane, data } => {
+            // Whoever types decides the size.
+            let area = core.client(client).map(|c| c.area).filter(|a| a.0 > 0);
+            if let Some(area) = area.filter(|a| *a != core.area) {
+                core.area = area;
+                if let Some(tab) = core.slots.get(&pane).map(|s| s.info.tab) {
+                    core.arrange(tab);
+                }
+            }
+            let slot = core.slot(pane)?;
+            slot.pane.emulator().scroll_to_bottom();
+            slot.pane.write(&data);
+        }
+        ClientMsg::Scroll { pane, lines } => core.slot(pane)?.pane.emulator().scroll(lines),
+        ClientMsg::ScrollToBottom { pane } => core.slot(pane)?.pane.emulator().scroll_to_bottom(),
+        ClientMsg::Spawn(spec) => {
+            let (pane, tab) = spawn(shared, core, spec)?;
+            return Ok(Some(ServerMsg::Spawned { pane, tab }));
+        }
+        ClientMsg::Restart { pane } => restart(shared, core, pane)?,
+        ClientMsg::Kill { pane } => {
+            core.slot(pane)?;
+            core.close(pane);
+            return Ok(Some(ServerMsg::Ok));
+        }
+        ClientMsg::Rename { pane, name } => {
+            let slot = core.slot(pane)?;
+            slot.info.name = name;
+            slot.auto_name = false;
+        }
+        ClientMsg::Focus { pane } => {
+            let tab = core.slot(pane)?.info.tab;
+            if let Some(t) = core.tab(tab) {
+                t.focus = pane;
+                if t.zoom.is_some_and(|z| z != pane) {
+                    t.zoom = None;
+                    core.arrange(tab);
+                }
+            }
+        }
+        ClientMsg::Zoom { pane } => {
+            let tab = core.slot(pane)?.info.tab;
+            if let Some(t) = core.tab(tab) {
+                t.focus = pane;
+                t.zoom = if t.zoom == Some(pane) || t.root.panes().len() < 2 { None } else { Some(pane) };
+                core.arrange(tab);
+            }
+        }
+        ClientMsg::Ratio { tab, path, ratio } => {
+            if let Some(t) = core.tab(tab) {
+                t.root.set_ratio(&path, ratio);
+                core.arrange(tab);
+            }
+        }
+        ClientMsg::Seen { pane } => {
+            core.slot(pane)?.tracker.seen(Instant::now());
+        }
+        ClientMsg::List => {
+            core.publish();
+            return Ok(Some(ServerMsg::State(core.state())));
+        }
+        ClientMsg::Hook { pane, event } => core.hook(pane, event)?,
+        ClientMsg::Stop => {
+            core.stopping = true;
+            return Ok(Some(ServerMsg::Ok));
+        }
+    }
+    core.version += 1;
+    Ok(None)
+}
+
+// ---------------------------------------------------------------- panes
+
+fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(PaneId, TabId)> {
+    let config = shared.config();
+    let default_shell = spec.argv.is_empty();
+    let argv = if default_shell { shell(&config, &spec.env) } else { spec.argv };
+    let cwd = spec.cwd.unwrap_or_else(crate::paths::home);
+    if !cwd.is_dir() {
+        bail!("{}: no such directory", cwd.display());
+    }
+    let split = spec.split.filter(|(p, _)| core.slots.contains_key(p));
+    let kind = procs::kind_of_command(&argv).unwrap_or(Kind::Other);
+    let command = if kind == Kind::Claude && config.claude_hooks {
+        let file = shared.dir.join("claude-hooks.json");
+        transport::write_private(&file, hooks::settings_json(&std::env::current_exe()?).as_bytes())?;
+        hooks::inject(&argv, &file)
+    } else {
+        argv.clone()
+    };
+
+    let id = core.id();
+    let mut env = spec.env;
+    env.retain(|(k, _)| k != "SNG_PANE" && k != "SNG_DIR");
+    env.push(("SNG_PANE".into(), id.to_string()));
+    env.push(("SNG_DIR".into(), shared.dir.to_string_lossy().into_owned()));
+    let launch = Launch { argv: command, cwd: cwd.clone(), env, cols: core.area.0, rows: core.area.1, scrollback: config.scrollback };
+    let pane = start(shared, &launch, id, 1)?;
+
+    let tab = match split {
+        Some((target, dir)) => {
+            let tab = core.slots[&target].info.tab;
+            if let Some(t) = core.tab(tab) {
+                t.root.split(target, id, dir);
+                t.focus = id;
+                t.zoom = None;
+            }
+            tab
+        }
+        None => {
+            let tab = core.id();
+            core.tabs.push(TabInfo { id: tab, root: crate::layout::Node::Leaf(id), focus: id, zoom: None });
+            tab
+        }
+    };
+    let now = Instant::now();
+    let auto_name = spec.name.is_none();
+    let name = spec.name.unwrap_or_else(|| core.default_name(id, &kind, &argv, &cwd));
+    let status = if kind == Kind::Other { Status::Shell } else { Status::Idle };
+    let info = PaneInfo {
+        id,
+        tab,
+        name,
+        kind,
+        title: String::new(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        argv,
+        status,
+        since_ms: 0,
+        age_ms: 0,
+        exit_code: None,
+        tool: None,
+        subagents: Vec::new(),
+        cpu: 0.0,
+        mem: 0,
+    };
+    let slot = Slot {
+        info,
+        pane,
+        launch,
+        run: 1,
+        started: now,
+        tracker: Tracker::new(status, now),
+        auto_name,
+        default_shell,
+        hinted: None,
+        view: None,
+        row_changed: Vec::new(),
+        generation: 0,
+        viewed_at: now - PREVIEW,
+        judged_at: now,
+    };
+    core.slots.insert(id, slot);
+    core.arrange(tab);
+    core.version += 1;
+    core.broadcast(id, Event::Spawned);
+    Ok((id, tab))
+}
+
+fn start(shared: &Arc<Shared>, launch: &Launch, id: PaneId, run: u32) -> Result<Arc<Pane>> {
+    let shared = shared.clone();
+    let pane = Pane::spawn(launch, move |signal| {
+        if let Signal::Exited(code) = signal {
+            shared.core.lock().exited(id, run, code);
+        }
+        shared.poke();
+    })?;
+    Ok(Arc::new(pane))
+}
+
+fn restart(shared: &Arc<Shared>, core: &mut Core, id: PaneId) -> Result<()> {
+    let slot = core.slot(id)?;
+    if slot.info.exit_code.is_none() {
+        bail!("{} is still running", slot.info.name);
+    }
+    let run = slot.run + 1;
+    let pane = start(shared, &slot.launch, id, run)?;
+    let now = Instant::now();
+    let status = if slot.info.kind == Kind::Other { Status::Shell } else { Status::Idle };
+    (slot.pane, slot.run, slot.started, slot.tracker, slot.info.exit_code, slot.hinted) = (pane, run, now, Tracker::new(status, now), None, None);
+    (slot.generation, slot.view) = (0, None);
+    for c in &mut core.clients {
+        c.screens.remove(&id);
+    }
+    core.version += 1;
+    Ok(())
+}
+
+fn shell(config: &Config, env: &[(String, String)]) -> Vec<String> {
+    if !config.shell.is_empty() {
+        return config.shell.clone();
+    }
+    let var = |k: &str| env.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()).or_else(|| std::env::var(k).ok());
+    if cfg!(windows) {
+        let on_path = |exe: &str| var("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()));
+        let exe = ["pwsh.exe", "powershell.exe"].into_iter().find(|e| on_path(e)).unwrap_or("cmd.exe");
+        vec![exe.to_string()]
+    } else {
+        vec![var("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into())]
+    }
+}
+
+impl Core {
+    fn id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id - 1
+    }
+
+    fn client(&mut self, id: u64) -> Option<&mut Client> {
+        self.clients.iter_mut().find(|c| c.id == id)
+    }
+
+    fn slot(&mut self, id: PaneId) -> Result<&mut Slot> {
+        self.slots.get_mut(&id).ok_or_else(|| anyhow!("no pane {id}"))
+    }
+
+    fn tab(&mut self, id: TabId) -> Option<&mut TabInfo> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// `claude:api`, with a number when that is taken.
+    fn default_name(&self, id: PaneId, kind: &Kind, argv: &[String], cwd: &std::path::Path) -> String {
+        let program = match kind {
+            Kind::Claude => "claude".to_string(),
+            Kind::Codex => "codex".to_string(),
+            Kind::Other => procs::stem(argv.first().map_or("", |s| s)),
+        };
+        let place = if cwd == crate::paths::home() { "~".into() } else { cwd.file_name().map_or_else(|| "/".into(), |n| n.to_string_lossy()) };
+        let base = format!("{program}:{place}");
+        let taken = |n: &str| self.slots.values().any(|s| s.info.id != id && s.info.name == n);
+        (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}#{i}") }).find(|n| !taken(n)).unwrap_or(base)
+    }
+
+    fn area_rect(&self) -> Rect {
+        Rect { x: 0, y: 0, w: self.area.0.max(1), h: self.area.1.max(1) }
+    }
+
+    /// Gives every pane of a tab its share of the area.
+    fn arrange(&mut self, tab: TabId) {
+        let area = self.area_rect();
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab) else { return };
+        let rects = match t.zoom {
+            Some(z) => vec![(z, area)],
+            None => t.root.rects(area),
+        };
+        for (id, r) in rects {
+            if let Some(slot) = self.slots.get_mut(&id) {
+                if (slot.launch.cols, slot.launch.rows) != (r.w, r.h) {
+                    (slot.launch.cols, slot.launch.rows) = (r.w, r.h);
+                    slot.pane.resize(r.w, r.h);
+                }
+            }
+        }
+    }
+
+    fn watched(&self, slot: &Slot) -> bool {
+        let zoomed_out = self.tabs.iter().any(|t| t.id == slot.info.tab && t.zoom.is_some_and(|z| z != slot.info.id));
+        !zoomed_out && self.clients.iter().any(|c| c.tab == Some(slot.info.tab))
+    }
+
+    fn see_tab(&mut self, tab: TabId) {
+        let now = Instant::now();
+        for s in self.slots.values_mut().filter(|s| s.info.tab == tab) {
+            s.tracker.seen(now);
+        }
+    }
+
+    fn exited(&mut self, id: PaneId, run: u32, code: i32) {
+        let Some(slot) = self.slots.get_mut(&id).filter(|s| s.run == run) else { return };
+        slot.info.exit_code = Some(code);
+        slot.info.tool = None;
+        slot.info.subagents.clear();
+        slot.tracker.set(Status::Exited, Instant::now());
+        self.version += 1;
+        let slot = &self.slots[&id];
+        let ordinary = slot.default_shell || slot.info.kind != Kind::Other;
+        self.broadcast(id, Event::Exited { code });
+        // Leaving a shell or an agent is a goodbye; a finished command has a result to read.
+        if code == 0 && ordinary {
+            self.close(id);
+        }
+    }
+
+    /// Ends the process, if it still runs, and forgets the pane.
+    fn close(&mut self, id: PaneId) {
+        let Some(slot) = self.slots.remove(&id) else { return };
+        slot.pane.kill();
+        // Closing a pseudo console can wait for its reader; do that elsewhere.
+        thread::spawn(move || drop(slot.pane));
+        let tab = slot.info.tab;
+        if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
+            match self.tabs[i].root.clone().remove(id) {
+                None => {
+                    self.tabs.remove(i);
+                }
+                Some(root) => {
+                    let t = &mut self.tabs[i];
+                    if t.focus == id {
+                        t.focus = root.panes()[0];
+                    }
+                    t.zoom = t.zoom.filter(|&z| z != id && root.panes().len() > 1);
+                    t.root = root;
+                    self.arrange(tab);
+                }
+            }
+        }
+        for c in &mut self.clients {
+            c.screens.remove(&id);
+        }
+        self.version += 1;
+        self.broadcast(id, Event::Closed);
+    }
+
+    fn hook(&mut self, id: PaneId, event: HookEvent) -> Result<()> {
+        let slot = self.slot(id)?;
+        if slot.info.exit_code.is_some() {
+            return Ok(());
+        }
+        slot.hinted = match &event {
+            HookEvent::Prompt | HookEvent::ToolStart { .. } | HookEvent::ToolEnd { .. } => Some(Status::Working),
+            HookEvent::NeedsHuman => Some(Status::Blocked),
+            HookEvent::Stop | HookEvent::SessionEnd => Some(Status::Idle),
+            HookEvent::SubagentStart { .. } | HookEvent::SubagentStop { .. } => slot.hinted,
+        };
+        let shown = match event {
+            HookEvent::Prompt => Some(Event::Prompted),
+            HookEvent::ToolStart { name, detail } => {
+                slot.info.tool = Some((name.clone(), detail.clone()));
+                Some(Event::ToolStart { name, detail })
+            }
+            HookEvent::ToolEnd { ok } => (!ok).then_some(Event::ToolFailed),
+            HookEvent::SubagentStart { id, kind } => {
+                slot.info.subagents.retain(|s| s.id != id);
+                slot.info.subagents.push(Subagent { id, kind: kind.clone() });
+                Some(Event::SubagentStart { kind })
+            }
+            HookEvent::SubagentStop { id } => {
+                slot.info.subagents.retain(|s| s.id != id);
+                Some(Event::SubagentStop)
+            }
+            HookEvent::SessionEnd => {
+                slot.info.subagents.clear();
+                slot.info.tool = None;
+                None
+            }
+            HookEvent::NeedsHuman | HookEvent::Stop => None,
+        };
+        if let Some(e) = shown {
+            self.broadcast(id, e);
+        }
+        Ok(())
+    }
+
+    /// Copies the live values into the records clients get.
+    fn publish(&mut self) {
+        let now = Instant::now();
+        for s in self.slots.values_mut() {
+            s.info.status = s.tracker.status();
+            s.info.since_ms = now.duration_since(s.tracker.since()).as_millis() as u64;
+            s.info.age_ms = now.duration_since(s.started).as_millis() as u64;
+        }
+    }
+
+    fn state(&self) -> State {
+        State { panes: self.slots.values().map(|s| s.info.clone()).collect(), tabs: self.tabs.clone() }
+    }
+
+    fn broadcast(&self, pane: PaneId, event: Event) {
+        for c in self.clients.iter().filter(|c| c.attached) {
+            let _ = c.tx.try_send(ServerMsg::Event { pane, event: event.clone() });
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the pump
+
+fn pump(shared: &Shared) {
+    let mut beat_at = Instant::now();
+    loop {
+        {
+            let mut woken = shared.woken.lock();
+            if !*woken {
+                shared.wake.wait_for(&mut woken, Duration::from_millis(50));
+            }
+            *woken = false;
+        }
+        let round = Instant::now();
+        {
+            let mut core = shared.core.lock();
+            if core.stopping {
+                return;
+            }
+            let beat = round.duration_since(beat_at) >= BEAT;
+            if beat {
+                beat_at = round;
+            }
+            core.observe(round, beat);
+            core.send_all();
+        }
+        if let Some(rest) = ROUND.checked_sub(round.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+}
+
+impl Core {
+    /// Takes in what the panes did since the last round.
+    fn observe(&mut self, now: Instant, beat: bool) {
+        let mut beats = Vec::new();
+        let mut events = Vec::new();
+        let ids: Vec<PaneId> = self.slots.keys().copied().collect();
+        for id in ids {
+            let watched = self.watched(&self.slots[&id]);
+            let Some(slot) = self.slots.get_mut(&id) else { continue };
+            let mut emu = slot.pane.emulator();
+            emu.flush_stale_sync();
+            let signals = emu.take_signals();
+            if signals.bell {
+                events.push((id, Event::Bell));
+            }
+            if let Some(text) = signals.clipboard {
+                events.push((id, Event::Clipboard(text)));
+            }
+            if beat {
+                let (chars, sample) = emu.take_beat();
+                if chars > 0 {
+                    beats.push(Beat { pane: id, chars, sample });
+                }
+            }
+            let fresh = emu.generation() != slot.generation;
+            if fresh && (watched || slot.view.is_none() || now.duration_since(slot.viewed_at) >= PREVIEW) {
+                slot.generation = emu.generation();
+                slot.viewed_at = now;
+                let view = emu.view();
+                let same_size = slot.view.as_ref().is_some_and(|o| (o.cols, o.rows) == (view.cols, view.rows));
+                slot.row_changed.resize(view.lines.len(), 0);
+                for (y, line) in view.lines.iter().enumerate() {
+                    if !same_size || slot.view.as_ref().is_none_or(|o| o.lines[y] != *line) {
+                        slot.row_changed[y] = slot.generation;
+                    }
+                }
+                slot.view = Some(view);
+                if emu.title() != slot.info.title {
+                    slot.info.title = emu.title().to_string();
+                    self.version += 1;
+                }
+            }
+            if beat && slot.info.exit_code.is_none() && slot.info.kind != Kind::Other {
+                slot.judged_at = now;
+                let seen = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text()).or(slot.hinted);
+                drop(emu);
+                if slot.tracker.observe(seen, watched, now) {
+                    self.version += 1;
+                    match slot.tracker.status() {
+                        Status::Blocked => events.push((id, Event::Blocked)),
+                        Status::Done => events.push((id, Event::Done)),
+                        _ => {}
+                    }
+                    if matches!(slot.tracker.status(), Status::Done | Status::Idle) {
+                        slot.info.tool = None;
+                    }
+                }
+            }
+        }
+        for (id, e) in events {
+            self.broadcast(id, e);
+        }
+        if !beats.is_empty() {
+            for c in self.clients.iter().filter(|c| c.attached) {
+                let _ = c.tx.try_send(ServerMsg::Beat(beats.clone()));
+            }
+        }
+    }
+
+    /// Brings every client up to date, as far as it keeps up.
+    fn send_all(&mut self) {
+        if self.clients.iter().any(|c| c.attached && c.state_version != self.version) {
+            self.publish();
+            let state = self.state();
+            for c in self.clients.iter_mut().filter(|c| c.attached && c.state_version != self.version) {
+                if c.tx.try_send(ServerMsg::State(state.clone())).is_ok() {
+                    c.state_version = self.version;
+                }
+            }
+        }
+        for c in self.clients.iter_mut().filter(|c| c.attached) {
+            for (id, slot) in &self.slots {
+                let Some(view) = &slot.view else { continue };
+                let have = c.screens.get(id).copied().unwrap_or(0);
+                if have == slot.generation {
+                    continue;
+                }
+                let lines = view.lines.iter().enumerate().filter(|(y, _)| slot.row_changed[*y] > have).map(|(y, l)| (y as u16, l.clone())).collect();
+                let update = ScreenUpdate { pane: *id, cols: view.cols, rows: view.rows, lines, cursor: view.cursor, modes: view.modes, offset: view.offset, history: view.history };
+                match c.tx.try_send(ServerMsg::Screen(update)) {
+                    Ok(()) => {
+                        c.screens.insert(*id, slot.generation);
+                    }
+                    Err(TrySendError::Full(_)) => break,
+                    Err(TrySendError::Disconnected(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Watches the process trees: which agent runs where, and what it costs.
+fn scan(shared: Arc<Shared>) {
+    let mut scanner = procs::Scanner::default();
+    loop {
+        let roots: Vec<(PaneId, u32)> = {
+            let core = shared.core.lock();
+            if core.stopping {
+                return;
+            }
+            core.slots.iter().filter(|(_, s)| s.info.exit_code.is_none()).filter_map(|(id, s)| Some((*id, s.pane.pid()?))).collect()
+        };
+        if !roots.is_empty() {
+            let usage = scanner.scan(&roots);
+            let mut core = shared.core.lock();
+            for (id, u) in usage {
+                core.apply_usage(id, u);
+            }
+            core.version += 1;
+        }
+        // Look again soon after something started; agents take a moment to appear.
+        let young = shared.core.lock().slots.values().any(|s| s.started.elapsed() < Duration::from_secs(5));
+        thread::sleep(if young { SCAN / 3 } else { SCAN });
+    }
+}
+
+impl Core {
+    fn apply_usage(&mut self, id: PaneId, u: procs::Usage) {
+        let Some(slot) = self.slots.get_mut(&id).filter(|s| s.info.exit_code.is_none()) else { return };
+        (slot.info.cpu, slot.info.mem) = (u.cpu, u.mem);
+        if let Some(cwd) = u.cwd.filter(|c| !c.as_os_str().is_empty()) {
+            slot.info.cwd = cwd.to_string_lossy().into_owned();
+        }
+        // A pane started as an agent stays one; a shell is whatever runs inside it.
+        let base = procs::kind_of_command(&slot.info.argv).unwrap_or(Kind::Other);
+        let kind = if base == Kind::Other { u.kind.unwrap_or(Kind::Other) } else { base };
+        if kind == slot.info.kind {
+            return;
+        }
+        slot.info.kind = kind.clone();
+        slot.hinted = None;
+        slot.info.tool = None;
+        slot.info.subagents.clear();
+        slot.tracker = Tracker::new(if kind == Kind::Other { Status::Shell } else { Status::Idle }, Instant::now());
+        if slot.auto_name {
+            let (argv, cwd) = (slot.info.argv.clone(), PathBuf::from(&slot.info.cwd));
+            let name = self.default_name(id, &kind, &argv, &cwd);
+            if let Some(slot) = self.slots.get_mut(&id) {
+                slot.info.name = name;
+            }
+        }
+    }
+}
