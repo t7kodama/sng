@@ -1,0 +1,111 @@
+//! User settings. Every field has a default; a missing file is not an error.
+use serde::Deserialize;
+use std::path::Path;
+
+/// How much show the top screen puts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fx {
+    Off,
+    Low,
+    High,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    /// Bell plus a desktop notification where the terminal supports OSC 9.
+    Desktop,
+    Bell,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Preset {
+    pub name: String,
+    /// Empty means the default shell.
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// The key that starts a command inside a terminal. Press it twice to send it.
+    pub prefix: String,
+    pub fx: Fx,
+    /// Frames per second of the top screen.
+    pub fps: u32,
+    /// Play the opening when `sng` starts.
+    pub intro: bool,
+    pub notify: Notify,
+    /// Pass hooks to Claude Code sessions started here, for exact tool and subagent data.
+    pub claude_hooks: bool,
+    /// Command line of the default shell; empty means the system's.
+    pub shell: Vec<String>,
+    pub scrollback: usize,
+    pub agents: Vec<Preset>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let preset = |name: &str, cmd: &[&str]| Preset { name: name.into(), command: cmd.iter().map(|s| s.to_string()).collect() };
+        Config {
+            prefix: "ctrl+b".into(),
+            fx: Fx::High,
+            fps: 30,
+            intro: true,
+            notify: Notify::Desktop,
+            claude_hooks: true,
+            shell: Vec::new(),
+            scrollback: 10_000,
+            agents: vec![preset("Claude Code", &["claude"]), preset("Codex", &["codex"]), preset("Shell", &[])],
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    pub fn load(file: &Path) -> Result<Config, String> {
+        match std::fs::read_to_string(file) {
+            Ok(text) => Config::parse(&text).map_err(|e| format!("{}:\n{e}", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_defaults_when_missing() {
+        let c = Config::load(Path::new("/nonexistent/sng.toml")).unwrap();
+        assert_eq!(c.prefix, "ctrl+b");
+        assert_eq!(c.fx, Fx::High);
+        assert!(c.claude_hooks);
+        assert_eq!(c.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Claude Code", "Codex", "Shell"]);
+    }
+
+    #[test]
+    fn config_overrides_one_field() {
+        let c = Config::parse("fx = \"max\"\n[[agents]]\nname = \"Gemini\"\ncommand = [\"gemini\"]\n").unwrap();
+        assert_eq!(c.fx, Fx::Max);
+        assert_eq!(c.fps, Config::default().fps);
+        assert_eq!(c.agents.len(), 1);
+        assert_eq!(c.agents[0].command, ["gemini"]);
+    }
+
+    #[test]
+    fn config_reports_bad_toml() {
+        let e = Config::parse("fps = \"fast\"").unwrap_err();
+        assert!(e.contains("fps"), "names the line at fault: {e}");
+        assert!(Config::parse("prefx = \"ctrl+a\"").unwrap_err().contains("prefx"), "typos are not swallowed");
+    }
+}
