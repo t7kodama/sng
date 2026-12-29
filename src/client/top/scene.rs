@@ -76,8 +76,7 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn new() -> Scene {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    pub fn new(seed: u64) -> Scene {
         Scene {
             pixels: Pixels::default(),
             hole: None,
@@ -391,6 +390,7 @@ impl Scene {
         });
     }
 }
+
 
 /// Two beams of light along the axis, for when it gets really busy.
 fn jets(p: &mut Pixels, hole: &Hole, power: f32, time: f32) {

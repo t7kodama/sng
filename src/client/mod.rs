@@ -3,6 +3,7 @@ pub mod app;
 pub mod conn;
 pub mod dialog;
 pub mod keys;
+pub mod lang;
 pub mod notify;
 pub mod termview;
 pub mod theme;

@@ -181,10 +181,13 @@ fn save_png(path: &std::path::Path, (w, h, data): &(usize, usize, Vec<u8>)) -> R
     Ok(())
 }
 
+/// The encoder and the size it was started with.
+type Encoder = (Child, usize, usize);
+
 struct Film {
     pane: Pane,
     cam: Camera,
-    video: Option<(PathBuf, Option<(Child, usize, usize)>)>,
+    video: Option<(PathBuf, Option<Encoder>)>,
     next: Instant,
 }
 

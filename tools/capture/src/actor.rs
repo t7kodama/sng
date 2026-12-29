@@ -139,7 +139,7 @@ impl Actor {
                 out.push_str(&format!("\x1b[{};1H{l}\x1b[K", y + 1));
             }
         }
-        out.push_str(&format!("\x1b[{};1H\x1b[J\x1b[{};3H\x1b[?2026l", next.len() + 1, (next.len() as i32 - if self.codex { 2 } else { 2 }).max(1)));
+        out.push_str(&format!("\x1b[{};1H\x1b[J\x1b[{};3H\x1b[?2026l", next.len() + 1, next.len().saturating_sub(2).max(1)));
         self.shown = next;
         print!("{out}");
         let _ = std::io::stdout().flush();
@@ -177,7 +177,7 @@ impl Actor {
     }
 
     fn measure_sometimes(&mut self, i: usize) {
-        if i % 5 == 0 {
+        if i.is_multiple_of(5) {
             self.measure();
         }
     }

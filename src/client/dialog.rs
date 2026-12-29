@@ -1,5 +1,6 @@
 //! Questions the program asks: what to start, whether to end something, a new name.
 
+use super::lang::tr;
 use super::theme::{self, rgb};
 use crate::config::Config;
 use crate::gfx::buffer::{fit, width, Buffer, Style};
@@ -19,7 +20,7 @@ pub enum Dialog {
     Launch(Launcher),
     Confirm { text: String, act: ClientMsg },
     Rename { pane: PaneId, name: Field },
-    Help,
+    Help { prefix: String },
 }
 
 /// A line of text being edited.
@@ -46,24 +47,25 @@ struct Preset {
     installed: bool,
 }
 
-const KEYS: &[(&str, &str)] = &[
-    ("", "ANYWHERE — press ctrl+b, then"),
-    ("space", "top screen"),
-    ("1-9  n p", "go to an agent / next / previous"),
-    ("b", "whoever has been waiting longest"),
-    ("c", "start an agent"),
-    ("% \"", "split: side by side / stacked"),
-    ("arrows  o", "move between split panes"),
-    ("z", "zoom a split pane"),
-    ("x  r", "end / rename"),
-    ("pgup", "scroll back (or shift+pgup, or the wheel)"),
-    ("d", "leave; agents keep running"),
-    ("ctrl+b", "send ctrl+b itself"),
-    ("", "TOP SCREEN — directly"),
-    ("arrows enter", "choose and open, or click a card"),
-    ("n x r b f q", "new, end, rename, blocked, effects, leave"),
-    ("", "MOUSE"),
-    ("drag", "select and copy (with shift if the app uses the mouse)"),
+/// Key, what it does in English, and in Japanese. `{p}` is the prefix.
+const KEYS: &[(&str, &str, &str)] = &[
+    ("", "ANYWHERE — press {p}, then", "どこでも — {p} に続けて"),
+    ("space", "top screen", "トップ画面へ"),
+    ("1-9  n p", "go to an agent / next / previous", "番号のエージェントへ / 次 / 前"),
+    ("b", "whoever has been waiting longest", "いちばん長く返事を待っているエージェントへ"),
+    ("c", "start an agent", "エージェントを起動"),
+    ("% \"", "split: side by side / stacked", "画面分割: 左右 / 上下"),
+    ("arrows  o", "move between split panes", "分割したペインの間を移動"),
+    ("z", "zoom a split pane", "ペインを一時的に全画面へ"),
+    ("x  r", "end / rename", "終了 / 名前を変更"),
+    ("pgup", "scroll back (or shift+pgup, or the wheel)", "さかのぼる（shift+pgup、ホイールでも可）"),
+    ("d", "leave; agents keep running", "離れる（エージェントは動き続ける）"),
+    ("{p}", "send {p} itself", "{p} そのものを送る"),
+    ("", "TOP SCREEN — directly", "トップ画面 — そのまま押す"),
+    ("arrows enter", "choose and open, or click a card", "選んで開く（カードのクリックでも可）"),
+    ("n x r b f q", "new, end, rename, blocked, effects, leave", "新規、終了、名前、返事待ち、演出、離れる"),
+    ("", "MOUSE", "マウス"),
+    ("drag", "select and copy; with shift if the app wants it", "選択してコピー（アプリがマウスを使うなら shift も）"),
 ];
 
 impl Field {
@@ -168,7 +170,7 @@ impl Dialog {
             return Outcome::Close;
         }
         match self {
-            Dialog::Help => Outcome::Close,
+            Dialog::Help { .. } => Outcome::Close,
             Dialog::Confirm { act, .. } => match e.code {
                 KeyCode::Char('y' | 'Y') => Outcome::Do(act.clone()),
                 KeyCode::Char('n' | 'N') => Outcome::Close,
@@ -224,9 +226,10 @@ impl Dialog {
     pub fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
         let plain = Style { fg: rgb(theme::WHITE), bg: PANEL, attrs: 0 };
         match self {
-            Dialog::Help => {
-                let r = panel(b, 72, KEYS.len() as u16 + 4, "KEYS", theme::CYAN);
-                for (i, (k, what)) in KEYS.iter().enumerate() {
+            Dialog::Help { prefix } => {
+                let r = panel(b, 72, KEYS.len() as u16 + 4, tr("KEYS", "操作"), theme::CYAN);
+                for (i, (k, en, ja)) in KEYS.iter().enumerate() {
+                    let (k, what) = (&k.replace("{p}", prefix), &tr(en, ja).replace("{p}", prefix));
                     let y = r.y as i32 + 2 + i as i32;
                     if y >= (r.y + r.h) as i32 - 1 {
                         break;
@@ -242,14 +245,14 @@ impl Dialog {
                 None
             }
             Dialog::Confirm { text, .. } => {
-                let r = panel(b, width(text).max(24) as u16 + 6, 6, "CONFIRM", theme::RED);
+                let r = panel(b, width(text).max(24) as u16 + 6, 6, tr("CONFIRM", "確認"), theme::RED);
                 let w = r.w.saturating_sub(6) as usize;
                 b.text(r.x as i32 + 3, r.y as i32 + 2, &fit(text, w), Style { attrs: attr::BOLD, ..plain });
-                b.text(r.x as i32 + 3, r.y as i32 + 3, &fit("y yes   n no", w), Style { fg: rgb(theme::SLATE), ..plain });
+                b.text(r.x as i32 + 3, r.y as i32 + 3, &fit(tr("y yes   n no", "y はい   n いいえ"), w), Style { fg: rgb(theme::SLATE), ..plain });
                 None
             }
             Dialog::Rename { name, .. } => {
-                let r = panel(b, 46, 5, "RENAME", theme::CYAN);
+                let r = panel(b, 46, 5, tr("RENAME", "名前を変更"), theme::CYAN);
                 let x = name.draw(b, r.x as i32 + 3, r.y as i32 + 2, r.w.saturating_sub(6) as usize, FIELD);
                 cursor(b, x, r.y as i32 + 2)
             }
@@ -340,14 +343,14 @@ impl Launcher {
             }
             (None, Ok(argv)) if !argv.is_empty() => argv,
             (None, Ok(_)) if self.row == self.presets.len() => {
-                self.error = "type a command, or choose one above".into();
+                self.error = tr("type a command, or choose one above", "コマンドを入力するか、上から選んでください").into();
                 return Outcome::Stay;
             }
             _ => self.presets.first().map(|p| p.argv.clone()).unwrap_or_default(),
         };
         let dir = expand(&self.dir.value());
         if !dir.is_dir() {
-            self.error = format!("no such directory: {}", dir.display());
+            self.error = format!("{}: {}", tr("no such directory", "フォルダがありません"), dir.display());
             return Outcome::Stay;
         }
         Outcome::Do(ClientMsg::Spawn(SpawnSpec { argv, cwd: Some(dir), name: None, split: self.split, env: crate::cli::environment() }))
@@ -355,9 +358,9 @@ impl Launcher {
 
     fn draw(&mut self, b: &mut Buffer, plain: Style) -> Option<Cursor> {
         let title = match self.split {
-            None => "NEW AGENT",
-            Some((_, Dir::Right)) => "SPLIT SIDE BY SIDE",
-            Some((_, Dir::Down)) => "SPLIT STACKED",
+            None => tr("NEW AGENT", "エージェントを起動"),
+            Some((_, Dir::Right)) => tr("SPLIT SIDE BY SIDE", "左右に分割"),
+            Some((_, Dir::Down)) => tr("SPLIT STACKED", "上下に分割"),
         };
         let n = self.presets.len();
         let r = panel(b, 64, n as u16 + 9, title, theme::CYAN);
@@ -372,13 +375,13 @@ impl Launcher {
             if !inside(y) {
                 break;
             }
-            let note = if p.installed { "" } else { "  (not found on PATH)" };
+            let note = if p.installed { "" } else { tr("  (not found on PATH)", "  （PATH にありません）") };
             let s = format!(" {}  {}{note}", i + 1, p.name);
             b.text(x, y, &" ".repeat(w), row_style(self.row == i));
             b.text(x, y, &fit(&s, w), row_style(self.row == i));
             self.zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, i));
         }
-        for (i, label, field) in [(n, "command", &self.command), (n + 1, "directory", &self.dir)] {
+        for (i, label, field) in [(n, tr("command", "コマンド"), &self.command), (n + 1, tr("directory", "フォルダ"), &self.dir)] {
             let y = r.y as i32 + 3 + i as i32;
             if !inside(y) {
                 break;
@@ -394,7 +397,7 @@ impl Launcher {
         let y = r.y as i32 + n as i32 + 6;
         if inside(y) {
             if self.error.is_empty() {
-                let hint = if self.row == n + 1 { "tab complete   enter start   esc cancel" } else { "↑↓ choose   enter start   tab directory   esc cancel" };
+                let hint = if self.row == n + 1 { tr("tab complete   enter start   esc cancel", "tab 補完   enter 起動   esc やめる") } else { tr("↑↓ choose   enter start   tab directory   esc cancel", "↑↓ 選択   enter 起動   tab フォルダ   esc やめる") };
                 b.text(x, y, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
             } else {
                 b.text(x, y, &fit(&self.error, w), Style { fg: rgb(theme::RED), attrs: attr::BOLD, ..plain });
@@ -578,9 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn help_fits_its_frame_in_every_language() {
+        for (k, en, ja) in KEYS {
+            assert!(width(k) <= 14, "{k}");
+            for s in [en, ja] {
+                let room = if k.is_empty() { 68 } else { 51 };
+                assert!(width(&s.replace("{p}", "ctrl+space")) <= room, "{s} takes {}", width(s));
+            }
+        }
+    }
+
+    #[test]
     fn tiny_sizes_never_panic() {
         let dir = tempfile::tempdir().unwrap();
-        for mut d in [launch(dir.path()), Dialog::Help, Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
+        for mut d in [launch(dir.path()), Dialog::Help { prefix: "ctrl+b".into() }, Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
             for w in 0..20 {
                 for h in 0..12 {
                     d.draw(&mut Buffer::new(w, h));

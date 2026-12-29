@@ -7,6 +7,7 @@ pub mod layout;
 pub mod scene;
 pub mod sky;
 
+use super::lang::tr;
 use super::theme::{self, rgb, Rgb};
 use super::world::World;
 use crate::config::Fx;
@@ -74,7 +75,8 @@ fn floats(r: Rect) -> [f32; 4] {
 
 impl Top {
     pub fn new(fx: Fx) -> Top {
-        Top { fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new() }
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        Top { fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
     }
 
     pub fn fx(&self) -> Fx {
@@ -244,7 +246,7 @@ impl Top {
             self.draw_card(i, world, b);
         }
         if world.state.panes.is_empty() {
-            let s = " no agents yet — press n to wake the first one ";
+            let s = tr(" no agents yet — press n to wake the first one ", " まだ誰もいません — n で最初のエージェントを起動 ");
             let y = if self.alive() { b.h as i32 * 4 / 5 } else { b.h as i32 / 2 };
             b.text_over((b.w as i32 - width(s) as i32) / 2, y, s, rgb(theme::WHITE), attr::BOLD);
         }
@@ -292,7 +294,7 @@ impl Top {
             activity: world.activity.get(&id),
             selected: self.selected(world) == Some(id),
             pulse: if !alive { 1.0 } else if blocked { 0.5 + 0.5 * (self.time * 5.5).sin() } else { flash },
-            comet: (alive && busy).then(|| self.time * 0.30 + id as f32 * 0.137),
+            comet: (alive && busy).then_some(self.time * 0.30 + id as f32 * 0.137),
         };
         cards::draw(b, r, &card, &|x, y| ground[(y - r.y) as usize * r.w as usize + (x - r.x) as usize]);
 
@@ -403,19 +405,19 @@ impl Top {
 
     fn footer(&mut self, world: &World, b: &mut Buffer) {
         let Some(y) = b.h.checked_sub(1) else { return };
-        let mut items = vec![("n new".to_string(), Hit::New)];
+        let mut items = vec![(tr("n new", "n 新規").to_string(), Hit::New)];
         if self.pages > 1 {
-            items.push((format!("tab page {}/{}", self.page + 1, self.pages), Hit::NextPage));
+            items.push((format!("tab {} {}/{}", tr("page", "ページ"), self.page + 1, self.pages), Hit::NextPage));
         }
         if world.count(Status::Blocked) > 0 {
-            items.push(("b next blocked".into(), Hit::NextBlocked));
+            items.push((tr("b next blocked", "b 返事待ちへ").into(), Hit::NextBlocked));
         }
         if !world.state.panes.is_empty() {
-            items.push(("x end".into(), Hit::End));
+            items.push((tr("x end", "x 終了").into(), Hit::End));
         }
-        items.push((format!("f effects:{}", format!("{:?}", self.fx).to_lowercase()), Hit::Effects));
-        items.push(("? keys".into(), Hit::Help));
-        items.push(("q leave".into(), Hit::Leave));
+        items.push((format!("f {}:{}", tr("effects", "演出"), format!("{:?}", self.fx).to_lowercase()), Hit::Effects));
+        items.push((tr("? keys", "? 操作").into(), Hit::Help));
+        items.push((tr("q leave", "q 離れる").into(), Hit::Leave));
         let mut x = 1;
         for (s, hit) in items {
             if x as usize + width(&s) > b.w as usize {
@@ -456,7 +458,7 @@ pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

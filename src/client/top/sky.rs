@@ -55,12 +55,12 @@ impl Sky {
         let rows = (h / 2) as f32;
         self.drops.truncate(drops);
         while self.drops.len() < drops {
-            self.drops.push(Drop { x: rng.below(w.max(1)) as u16, y: rng.range(-rows, rows), speed: rng.range(5.0, 17.0), len: 4 + rng.below(12) as u16, seed: rng.next() as u32 });
+            self.drops.push(Drop { x: rng.below(w.max(1)) as u16, y: rng.range(-rows, rows), speed: rng.range(5.0, 17.0), len: 4 + rng.below(12) as u16, seed: rng.bits() as u32 });
         }
         for d in &mut self.drops {
             d.y += d.speed * (0.45 + 0.8 * speed) * dt;
             if d.y - d.len as f32 > rows {
-                *d = Drop { x: rng.below(w.max(1)) as u16, y: -rng.range(0.0, 12.0), speed: rng.range(5.0, 17.0), len: 4 + rng.below(12) as u16, seed: rng.next() as u32 };
+                *d = Drop { x: rng.below(w.max(1)) as u16, y: -rng.range(0.0, 12.0), speed: rng.range(5.0, 17.0), len: 4 + rng.below(12) as u16, seed: rng.bits() as u32 };
             }
         }
     }
@@ -105,7 +105,7 @@ impl Sky {
                 }
                 // Each cell keeps its character for a while, then flickers to another.
                 let slot = (time * 2.5 + (d.seed % 97) as f32 * 0.1) as u32;
-                let g = KANA[((d.seed ^ (y as u32).wrapping_mul(0x9E37_79B1) ^ slot.wrapping_mul((i as u32 % 3 == 0) as u32 * 0x85EB_CA6B)) >> 7) as usize % KANA.len()];
+                let g = KANA[((d.seed ^ (y as u32).wrapping_mul(0x9E37_79B1) ^ slot.wrapping_mul((i as u32).is_multiple_of(3) as u32 * 0x85EB_CA6B)) >> 7) as usize % KANA.len()];
                 let fade = 1.0 - i as f32 / d.len as f32;
                 let c = if i == 0 { mix(color, (255, 255, 255), 0.5) } else { color };
                 let strength = if i == 0 { 0.75 } else { 0.07 + 0.36 * fade * fade };

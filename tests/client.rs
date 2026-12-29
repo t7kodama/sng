@@ -218,6 +218,41 @@ fn ending_an_agent_asks_first() {
 }
 
 #[test]
+fn instructions_follow_the_language() {
+    for (config, locale, want) in [("auto", "ja_JP.UTF-8", "新規"), ("auto", "de_DE.UTF-8", "n new"), ("ja", "C", "新規"), ("en", "ja_JP.UTF-8", "n new")] {
+        let s = Server::with(&[("LC_ALL", locale)], &format!("{QUIET}lang = \"{config}\"\n"));
+        let t = Terminal::open(&s, 100, 30);
+        t.wait_text(want);
+        t.keys("?");
+        t.wait_text(if want == "新規" { "トップ画面" } else { "TOP SCREEN" });
+    }
+}
+
+#[test]
+fn colors_can_be_forced() {
+    use sng::proto::Color;
+    for (config, truecolor) in [("256", false), ("true", true)] {
+        let s = Server::with(&[], &format!("intro = false\nfx = \"off\"\ncolors = \"{config}\"\n"));
+        let t = Terminal::open(&s, 100, 30);
+        t.wait_text("SINGULARITY");
+        let (x, y) = t.find("SINGULARITY").unwrap();
+        assert_eq!(matches!(t.cell(x, y).fg, Color::Rgb(..)), truecolor);
+    }
+}
+
+#[test]
+fn dark_ground_can_be_forced_for_light_terminals() {
+    use sng::proto::Color;
+    let s = Server::with(&[], &format!("{QUIET}force_dark = true\n"));
+    new_agent(&s, "alpha", "echo inside alpha; exec cat");
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("alpha");
+    t.keys("1");
+    t.wait_inside("inside alpha");
+    assert!(matches!((t.cell(0, 1).fg, t.cell(0, 1).bg, t.cell(50, 20).bg), (Color::Rgb(..), Color::Rgb(12, 12, 16), Color::Rgb(12, 12, 16))));
+}
+
+#[test]
 fn nested_start_is_refused() {
     let s = quiet();
     let out = s.command(&[]).env("SNG_PANE", "1").output().unwrap();

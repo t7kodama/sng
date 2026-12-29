@@ -1,6 +1,7 @@
 //! The terminal view: panes exactly as their applications drew them, below one status line.
 
 use super::keys::{encode_key, encode_mouse};
+use super::lang::tr;
 use super::theme::{self, rgb, status_color, status_sign};
 use super::world::{Screen, World};
 use crate::gfx::buffer::{fit, width, Buffer, Style};
@@ -64,7 +65,7 @@ impl Selection {
     /// First and last selected column of a row.
     fn columns(&self, y: u16) -> Option<(u16, u16)> {
         let (a, b) = self.ordered();
-        (a.1..=b.1).contains(&y).then(|| (if y == a.1 { a.0 } else { 0 }, if y == b.1 { b.0 } else { u16::MAX }))
+        (a.1..=b.1).contains(&y).then_some((if y == a.1 { a.0 } else { 0 }, if y == b.1 { b.0 } else { u16::MAX }))
     }
 
     fn text(&self, s: &Screen) -> String {
@@ -131,7 +132,7 @@ impl TermView {
                 b.text(x.max(r.x as i32), r.y as i32, &label, Style { fg: Color::Rgb(0, 0, 0), bg: rgb(theme::AMBER), attrs: 0 });
             }
             if let Some(code) = world.pane(id).and_then(|p| p.exit_code) {
-                let label = format!(" exit {code} — enter: close   r: restart ");
+                let label = format!(" exit {code} — {} ", tr("enter: close   r: restart", "enter: 閉じる   r: 再実行"));
                 let y = (r.y + r.h) as i32 - 1;
                 b.text(r.x as i32, y, &fit(&label, r.w as usize), Style { fg: Color::Rgb(0, 0, 0), bg: rgb(theme::AMBER), attrs: 0 });
             } else if focus == Some(id) && r.w > 0 && r.h > 0 {

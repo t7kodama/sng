@@ -11,7 +11,8 @@ use super::theme::{self, rgb};
 use super::top::{Hit, Top};
 use super::transition::Transition;
 use super::world::World;
-use crate::config::{Config, Fx};
+use super::lang::{self, tr};
+use crate::config::{Colors, Config, Fx};
 use crate::gfx::buffer::{width, Buffer, Depth, Painter, Style};
 use crate::layout::{Dir, Toward};
 use crate::proto::*;
@@ -67,6 +68,7 @@ struct App {
 pub fn run(config: Config) -> Result<()> {
     let prefix = super::keys::parse_key(&config.prefix);
     let Some(prefix) = prefix else { bail!("the prefix `{}` in the configuration is not a key", config.prefix) };
+    lang::set(config.lang);
     let conn = Conn::open_or_start(&crate::paths::runtime())?;
     let mut server = conn.stream.try_clone()?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
@@ -138,6 +140,8 @@ fn writer(done: Sender<Msg>) -> SyncSender<Vec<u8>> {
                 break;
             }
         }
+        // Without an output there is no point in going on.
+        let _ = done.send(Msg::Gone);
     });
     tx
 }
@@ -225,7 +229,12 @@ impl Drop for TerminalGuard {
 
 /// Whether the terminal shows 24-bit color. Nearly all do and say so; Windows consoles
 /// that run us at all do but keep quiet.
-fn depth() -> Depth {
+fn depth(config: &Config) -> Depth {
+    match config.colors {
+        Colors::True => return Depth::True,
+        Colors::Palette => return Depth::Palette,
+        Colors::Auto => {}
+    }
     let var = |k| std::env::var(k).unwrap_or_default();
     let declared = matches!(var("COLORTERM").as_str(), "truecolor" | "24bit");
     if declared || cfg!(windows) || var("TERM").contains("direct") {
@@ -235,9 +244,23 @@ fn depth() -> Depth {
     }
 }
 
+/// Replaces the terminal's own default colors by ours, the ones agents are told about.
+fn darken(b: &mut Buffer) {
+    for y in 0..b.h {
+        for c in b.row_mut(y) {
+            if c.fg == Color::Default {
+                c.fg = Color::Rgb(220, 220, 228);
+            }
+            if c.bg == Color::Default {
+                c.bg = Color::Rgb(12, 12, 16);
+            }
+        }
+    }
+}
+
 impl App {
     fn run(&mut self, rx: Receiver<Msg>, frames: SyncSender<Vec<u8>>) -> Result<()> {
-        let mut painter = Painter::new(depth());
+        let mut painter = Painter::new(depth(&self.config));
         let mut frame = Buffer::new(self.size.0, self.size.1);
         let mut writing = false;
         let mut slow = 0.0f32;
@@ -318,6 +341,9 @@ impl App {
                     self.other = Buffer::new(b.w, b.h);
                 }
                 term.draw(&self.world, &mut self.other);
+                if self.config.force_dark {
+                    darken(&mut self.other);
+                }
             }
             self.top.draw(&self.world, b);
             t.draw(&self.other, b);
@@ -327,6 +353,9 @@ impl App {
         let mut cursor = match &mut self.term {
             Some(t) => {
                 let c = t.draw(&self.world, b);
+                if self.config.force_dark {
+                    darken(b);
+                }
                 if self.prefixed.is_some() {
                     let s = format!(" {}… ? ", self.config.prefix);
                     b.text(b.w as i32 - width(&s) as i32, 0, &s, Style { fg: Color::Rgb(0, 0, 0), bg: rgb(theme::AMBER), attrs: attr::BOLD });
@@ -346,7 +375,7 @@ impl App {
         if let Some(d) = &mut self.dialog {
             cursor = d.draw(b);
         } else if self.prefixed.is_some_and(|t| t.elapsed() > HINT) {
-            Dialog::Help.draw(b);
+            self.help().draw(b);
         }
         cursor
     }
@@ -442,9 +471,9 @@ impl App {
         let looking = self.window_focused && self.term.as_ref().is_some_and(|t| self.world.tab(t.tab).is_some_and(|t| t.root.contains(pane)));
         let name = self.world.pane(pane).map_or("an agent", |p| &p.name);
         let message = match event {
-            Event::Blocked => format!("{name} needs you"),
-            Event::Done if !self.window_focused => format!("{name} is done"),
-            Event::Exited { code } if *code != 0 && !self.window_focused => format!("{name} ended with {code}"),
+            Event::Blocked => tr("{} needs you", "{} が返事を待っています").replace("{}", name),
+            Event::Done if !self.window_focused => tr("{} is done", "{} が完了しました").replace("{}", name),
+            Event::Exited { code } if *code != 0 && !self.window_focused => tr("{} has failed", "{} が異常終了しました").replace("{}", name),
             _ => return,
         };
         if !looking {
@@ -517,7 +546,7 @@ impl App {
         match self.world.next_blocked() {
             Some(p) => self.open(p),
             None => {
-                self.toast("nobody is waiting for you", theme::GREEN);
+                self.toast(tr("nobody is waiting for you", "返事を待っているエージェントはいません"), theme::GREEN);
                 Ok(())
             }
         }
@@ -531,9 +560,13 @@ impl App {
 
     fn end(&mut self) {
         if let Some(p) = self.current().and_then(|c| self.world.pane(c)) {
-            let text = format!("end {}?", p.name);
+            let text = tr("end {}?", "{} を終了しますか？").replace("{}", &p.name);
             self.dialog = Some(Dialog::confirm(text, ClientMsg::Kill { pane: p.id }));
         }
+    }
+
+    fn help(&self) -> Dialog {
+        Dialog::Help { prefix: self.config.prefix.clone() }
     }
 
     fn rename(&mut self) {
@@ -558,7 +591,8 @@ impl App {
             Act::Open(p) => self.open(p),
             Act::Send(m) => self.send(m),
             Act::Copy(text) => {
-                self.toast(format!("copied {} characters", text.chars().count()), theme::GREEN);
+                let n = text.chars().count();
+                self.toast(tr("copied {} characters", "{} 文字をコピーしました").replace("{}", &n.to_string()), theme::GREEN);
                 self.extra.extend(notify::osc52(&text));
                 notify::copy_natively(text);
                 Ok(())
@@ -699,7 +733,7 @@ impl App {
                 self.term.as_ref().and(self.current()).map_or(Ok(()), |pane| self.conn.send(&ClientMsg::Scroll { pane, lines: half.max(1) }))
             }
             KeyCode::Char('?') => {
-                self.dialog = Some(Dialog::Help);
+                self.dialog = Some(self.help());
                 Ok(())
             }
             _ => Ok(()),
@@ -725,7 +759,7 @@ impl App {
             KeyCode::Char('x') => self.end(),
             KeyCode::Char('r') => self.rename(),
             KeyCode::Char('f') => self.cycle_fx(),
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('?') => self.dialog = Some(self.help()),
             KeyCode::Char('q' | 'd') => self.quit = Some(String::new()),
             _ => {}
         }
@@ -765,7 +799,7 @@ impl App {
                     Some(Hit::NextBlocked) => return self.next_blocked(),
                     Some(Hit::End) => self.end(),
                     Some(Hit::Effects) => self.cycle_fx(),
-                    Some(Hit::Help) => self.dialog = Some(Dialog::Help),
+                    Some(Hit::Help) => self.dialog = Some(self.help()),
                     Some(Hit::Leave) => self.quit = Some(String::new()),
                     Some(Hit::NextPage) => self.top.turn_page(1),
                     None => {}

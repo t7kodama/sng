@@ -21,6 +21,25 @@ pub enum Notify {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lang {
+    Auto,
+    En,
+    Ja,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum Colors {
+    /// What the terminal says about itself.
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "true")]
+    True,
+    #[serde(rename = "256")]
+    Palette,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
@@ -38,6 +57,12 @@ pub struct Config {
     pub fx: Fx,
     /// Frames per second of the top screen. 0: 15, 30 or 60, depending on `fx`.
     pub fps: u32,
+    pub colors: Colors,
+    /// Paint terminals on a dark ground of our own. For light terminals: agents are told
+    /// that the background is dark and choose their colors for that.
+    pub force_dark: bool,
+    /// Language of instructions.
+    pub lang: Lang,
     /// Play the opening when `sng` starts.
     pub intro: bool,
     pub notify: Notify,
@@ -56,6 +81,9 @@ impl Default for Config {
             prefix: "ctrl+b".into(),
             fx: Fx::High,
             fps: 0,
+            colors: Colors::Auto,
+            force_dark: false,
+            lang: Lang::Auto,
             intro: true,
             notify: Notify::Desktop,
             claude_hooks: true,
@@ -109,6 +137,11 @@ mod tests {
         assert_eq!(c.fps, Config::default().fps);
         assert_eq!(c.agents.len(), 1);
         assert_eq!(c.agents[0].command, ["gemini"]);
+    }
+
+    #[test]
+    fn the_example_shows_the_defaults() {
+        assert_eq!(Config::parse(include_str!("../config.example.toml")), Ok(Config::default()));
     }
 
     #[test]

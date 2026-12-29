@@ -1,0 +1,27 @@
+# 置き場所: Linux/macOS は ~/.config/sng/config.toml、Windows は %APPDATA%\sng\config.toml
+# すべて省略できます。値は既定値です。
+
+prefix = "ctrl+b"        # ターミナルの中で操作を始めるキー。2 度押しでそのまま送る
+fx = "high"              # 演出の強さ: "off" "low" "high" "max"（トップ画面の f でも切り替え）
+fps = 0                  # トップ画面の毎秒コマ数。0 は fx に応じて 15 / 30 / 60
+intro = true             # 起動時のオープニング
+lang = "auto"            # 操作説明の言語: "auto" "en" "ja"
+colors = "auto"          # "auto" "true"（24 ビット） "256"。SSH 先で色が粗いときは "true"
+force_dark = false       # 明るい背景の端末で文字が読みにくいときは true
+notify = "desktop"       # 返事待ちの通知: "desktop"（ベル + デスクトップ通知） "bell" "off"
+claude_hooks = true      # sng から起動した Claude Code に、そのセッション限りのフックを渡す
+shell = []               # シェルのコマンド。空ならシステムの既定。例: ["fish"] ["pwsh.exe"]
+scrollback = 10000       # さかのぼれる行数
+
+# 起動ダイアログの一覧。書くと既定の 3 つを置き換えます。command が空ならシェル
+[[agents]]
+name = "Claude Code"
+command = ["claude"]
+
+[[agents]]
+name = "Codex"
+command = ["codex"]
+
+[[agents]]
+name = "Shell"
+command = []
