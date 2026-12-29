@@ -42,6 +42,12 @@ impl Terminal {
         self.wait(text, |s| s.iter().any(|l| l.contains(text)));
     }
 
+    /// Waits for a text in an open terminal. Cards on the top screen show terminal text
+    /// too, so finding it is not enough.
+    pub fn wait_inside(&self, text: &str) {
+        self.wait(&format!("{text:?} in an open terminal"), |s| !s[0].contains("AGENTS") && s[1..].iter().any(|l| l.contains(text)));
+    }
+
     pub fn wait_gone(&self, text: &str) {
         self.wait(&format!("{text} to go away"), |s| !s.iter().any(|l| l.contains(text)));
     }

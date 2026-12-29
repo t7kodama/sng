@@ -148,6 +148,26 @@ fn split_shares_the_area() {
 }
 
 #[test]
+fn unopened_panes_already_have_the_right_size() {
+    // Opening one must show its screen at once, not a blank one that is being redrawn.
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41 });
+    c.until("resized without being opened", |c| c.last.get(&p).is_some_and(|u| (u.cols, u.rows) == (130, 41)));
+    // Someone else's open tab is theirs.
+    let tab = c.pane(p).unwrap().tab;
+    let mut other = s.client();
+    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30 });
+    other.until("resized by the one who looks", |c| c.last.get(&p).is_some_and(|u| u.cols == 90));
+    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41 });
+    std::thread::sleep(Duration::from_millis(500));
+    let q = c.spawn(&["cat"]);
+    c.until("a later pane", |c| c.last.contains_key(&q));
+    assert_eq!(c.last[&p].cols, 90);
+}
+
+#[test]
 fn failed_command_stays_visible_with_its_code() {
     let s = Server::start();
     let mut c = s.client();

@@ -127,10 +127,10 @@ fn paste_arrives_in_one_piece() {
     let t = Terminal::open(&s, 100, 30);
     t.wait_text("alpha");
     t.keys("1");
-    t.wait_text("ready");
+    t.wait_inside("ready");
     t.keys("\x1b[200~one\ntwo\x1b[201~");
-    t.wait_text("^[[200~one");
-    t.wait_text("two^[[201~");
+    t.wait_inside("^[[200~one");
+    t.wait_inside("two^[[201~");
 }
 
 #[test]
@@ -140,9 +140,9 @@ fn mouse_reaches_applications() {
     let t = Terminal::open(&s, 100, 30);
     t.wait_text("alpha");
     t.keys("1");
-    t.wait_text("ready");
+    t.wait_inside("ready");
     t.click(20, 10);
-    t.wait_text("^[[<0;21;10M");
+    t.wait_inside("^[[<0;21;10M");
 }
 
 #[test]
@@ -152,9 +152,9 @@ fn japanese_goes_both_ways() {
     let t = Terminal::open(&s, 100, 30);
     t.wait_text("alpha");
     t.keys("1");
-    t.wait_text("準備完了");
+    t.wait_inside("準備完了");
     t.keys("漢字かな");
-    t.wait_text("漢字かな");
+    t.wait_inside("漢字かな");
     let c = t.pane.emulator().view().cursor;
     assert_eq!((c.x, c.y, c.visible), (8, 2, true), "the input method anchors to the real cursor");
 }
@@ -166,9 +166,9 @@ fn prefix_twice_reaches_the_application() {
     let t = Terminal::open(&s, 100, 30);
     t.wait_text("alpha");
     t.keys("1");
-    t.wait_text("ready");
+    t.wait_inside("ready");
     t.keys(&format!("{PREFIX}{PREFIX}"));
-    t.wait_text("^B");
+    t.wait_inside("^B");
 }
 
 #[test]
@@ -178,9 +178,9 @@ fn shift_enter_survives_when_both_sides_speak_kitty() {
     let t = Terminal::open(&s, 100, 30);
     t.wait_text("alpha");
     t.keys("1");
-    t.wait_text("ready");
+    t.wait_inside("ready");
     t.keys("\x1b[13;2u");
-    t.wait_text("^[[13;2u");
+    t.wait_inside("^[[13;2u");
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn starting_without_agents_offers_to_start_one() {
         t.keys("\r");
         t.wait("a prompt", |l| l[0].contains("sh:") && l[1].contains(['$', '#']));
         t.keys("echo $((20+3))\r");
-        t.wait_text("23");
+        t.wait_inside("23");
     }
 }
 
@@ -250,7 +250,7 @@ fn typing_stays_quick_while_the_singularity_burns() {
         let word = format!("w{i}w");
         let start = Instant::now();
         t.keys(&word);
-        t.wait_text(&word);
+        t.wait_inside(&word);
         worst = worst.max(start.elapsed());
     }
     assert!(worst < Duration::from_millis(400), "{worst:?}");

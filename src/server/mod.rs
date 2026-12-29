@@ -32,6 +32,7 @@ const ROUND: Duration = Duration::from_millis(8);
 /// Panes nobody is looking into are refreshed this often.
 const PREVIEW: Duration = Duration::from_millis(66);
 const BEAT: Duration = Duration::from_millis(100);
+const SETTLE: Duration = Duration::from_millis(120);
 const SCAN: Duration = Duration::from_millis(1500);
 /// Messages a client may fall behind before we start skipping screens for it.
 const QUEUE: usize = 64;
@@ -53,6 +54,9 @@ struct Core {
     version: u64,
     /// The area tabs are laid out in.
     area: (u16, u16),
+    /// When to bring the tabs nobody looks at to that size. Not at once, or dragging a
+    /// window edge would make every agent redraw all the time.
+    settle_at: Option<Instant>,
     stopping: bool,
 }
 
@@ -106,7 +110,7 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
     let _ = std::env::set_current_dir(crate::paths::home());
 
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core { slots: BTreeMap::new(), tabs: Vec::new(), clients: Vec::new(), next_id: 1, version: 1, area: (80, 24), stopping: false }),
+        core: Mutex::new(Core { slots: BTreeMap::new(), tabs: Vec::new(), clients: Vec::new(), next_id: 1, version: 1, area: (80, 24), settle_at: None, stopping: false }),
         wake: Condvar::new(),
         woken: Mutex::new(false),
         dir,
@@ -234,6 +238,7 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
                 (c.tab, c.area) = (tab, (cols, rows));
             }
             core.area = (cols, rows);
+            core.settle_at = Some(Instant::now() + SETTLE);
             if let Some(tab) = tab {
                 core.arrange(tab);
                 core.see_tab(tab);
@@ -634,6 +639,13 @@ fn pump(shared: &Shared) {
             let beat = round.duration_since(beat_at) >= BEAT;
             if beat {
                 beat_at = round;
+            }
+            if core.settle_at.is_some_and(|t| t <= round) {
+                core.settle_at = None;
+                let hidden: Vec<TabId> = core.tabs.iter().map(|t| t.id).filter(|t| !core.clients.iter().any(|c| c.tab == Some(*t))).collect();
+                for tab in hidden {
+                    core.arrange(tab);
+                }
             }
             core.observe(round, beat);
             core.send_all();
