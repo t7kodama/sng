@@ -1,0 +1,8 @@
+● Agent(look around)
+────────────────────────────────────────────────────────────────────────────────
+  Auto mode can't check actions in this session
+  Auto mode's safety check runs on the server. Your requests go through 127.0.0.1:8123, and the check isn't getting through.
+  You can stay in auto mode and approve each action that needs the check yourself.
+  To fix this, use a Claude model and have the gateway allow the check:
+  https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through
+  enter to stay in auto mode · shift+tab to leave for accept edits mode and stop · esc to cancel

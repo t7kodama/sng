@@ -1,0 +1,494 @@
+//! The server as its clients see it, over a real connection to a real process.
+#![cfg(unix)]
+mod common;
+use common::*;
+use sng::layout::Dir;
+use sng::proto::*;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[test]
+fn spawn_type_and_see_output() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.type_in(p, "marco\r");
+    c.wait_text(p, "marco");
+    c.until("activity", |c| c.chars.get(&p).is_some_and(|&n| n >= 5));
+    assert!(c.events.iter().any(|e| e.0 == p && matches!(e.1, Event::Spawned { .. })));
+}
+
+#[test]
+fn works_over_tcp() {
+    let s = Server::with(&[("SNG_TRANSPORT", "tcp")], "");
+    assert!(s.path().join("server.addr").exists());
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.type_in(p, "polo\r");
+    c.wait_text(p, "polo");
+}
+
+#[test]
+fn survives_client_disconnect() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "read x; echo got $x; sleep 60"]);
+    drop(c);
+    let mut c = s.client();
+    c.until("the pane is still there", |c| c.pane(p).is_some());
+    c.type_in(p, "again\r");
+    c.wait_text(p, "got again");
+}
+
+#[test]
+fn stale_endpoint_is_replaced() {
+    let mut s = Server::start();
+    let mut child = s.child.take().unwrap();
+    child.kill().unwrap(); // SIGKILL: no chance to clean up
+    child.wait().unwrap();
+    assert!(s.path().join("server.sock").exists());
+    let out = s.cli(&["new", "--name", "phoenix", "--", "cat"]);
+    assert!(out.status.success(), "{out:?}");
+    let ls = String::from_utf8(s.cli(&["ls"]).stdout).unwrap();
+    assert!(ls.contains("phoenix"), "{ls}");
+    assert!(s.cli(&["stop"]).status.success());
+}
+
+#[test]
+fn second_server_bows_out() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    let out = s.cli(&["server"]); // returns instead of serving
+    assert!(!out.status.success());
+    let mut c = s.client();
+    c.until("the first server is undisturbed", |c| c.pane(p).is_some());
+}
+
+#[test]
+fn flood_does_not_block_input() {
+    let s = Server::start();
+    let mut c = s.client();
+    let _noise = c.spawn(&["yes", "flooding the terminal with text"]);
+    let p = c.spawn(&["cat"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    c.type_in(p, "still alive\r");
+    c.wait_text(p, "still alive");
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_client_that_stops_reading_harms_nobody() {
+    let s = Server::start();
+    let mut stuck = s.client();
+    let _noise = stuck.spawn(&["yes", "x"]);
+    std::thread::sleep(Duration::from_millis(1500)); // its socket fills up
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.type_in(p, "fine\r");
+    c.wait_text(p, "fine");
+}
+
+#[test]
+fn two_clients_see_same_screen() {
+    let s = Server::start();
+    let (mut a, mut b) = (s.client(), s.client());
+    let p = a.spawn(&["cat"]);
+    a.type_in(p, "shared\r");
+    a.wait_text(p, "shared");
+    b.wait_text(p, "shared");
+}
+
+#[test]
+fn kill_removes_pane_and_tab() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.until("listed", |c| c.pane(p).is_some());
+    c.send(ClientMsg::Kill { pane: p });
+    c.until("gone", |c| c.state.panes.is_empty() && c.state.tabs.is_empty());
+    assert!(c.events.contains(&(p, Event::Closed)));
+}
+
+#[test]
+fn stop_ends_server_and_children() {
+    let mut s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "trap '' HUP; echo pid $$; while :; do sleep 1; done"]);
+    c.wait_text(p, "pid ");
+    let pid: i32 = c.screens[&p][0].trim_start_matches("pid ").trim().parse().unwrap();
+    assert!(s.cli(&["stop"]).status.success());
+    let mut child = s.child.take().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5), "server lingers");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!is_running(pid), "agent outlived the server");
+    assert!(!s.path().join("server.sock").exists());
+}
+
+#[test]
+fn split_shares_the_area() {
+    let s = Server::start();
+    let mut c = s.client();
+    let a = c.spawn(&["cat"]);
+    c.until("listed", |c| c.pane(a).is_some());
+    let tab = c.pane(a).unwrap().tab;
+    c.send(ClientMsg::View { tab: Some(tab), cols: 81, rows: 20, peek: false });
+    let b = c.spawn_spec(SpawnSpec { argv: vec!["cat".into()], split: Some((a, Dir::Right)), env: std::env::vars().collect(), ..Default::default() });
+    c.until("both sized", |c| c.last.get(&a).is_some_and(|u| u.cols == 40) && c.last.get(&b).is_some_and(|u| (u.cols, u.rows) == (40, 20)));
+    assert_eq!(c.state.tabs.len(), 1);
+    assert_eq!(c.state.tabs[0].focus, b);
+    c.send(ClientMsg::Zoom { pane: a });
+    c.until("zoomed", |c| c.last[&a].cols == 81);
+    c.send(ClientMsg::Kill { pane: b });
+    c.until("one left", |c| c.state.panes.len() == 1 && c.state.tabs[0].zoom.is_none());
+}
+
+#[test]
+fn unopened_panes_already_have_the_right_size() {
+    // Opening one must show its screen at once, not a blank one that is being redrawn.
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41, peek: false });
+    c.until("resized without being opened", |c| c.last.get(&p).is_some_and(|u| (u.cols, u.rows) == (130, 41)));
+    // Someone else's open tab is theirs.
+    let tab = c.pane(p).unwrap().tab;
+    let mut other = s.client();
+    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30, peek: false });
+    other.until("resized by the one who looks", |c| c.last.get(&p).is_some_and(|u| u.cols == 90));
+    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41, peek: false });
+    std::thread::sleep(Duration::from_millis(500));
+    let q = c.spawn(&["cat"]);
+    c.until("a later pane", |c| c.last.contains_key(&q));
+    assert_eq!(c.last[&p].cols, 90);
+}
+
+#[test]
+fn failed_command_stays_visible_with_its_code() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "echo oh no; exit 7"]);
+    c.wait_status(p, Status::Exited);
+    assert_eq!(c.pane(p).unwrap().exit_code, Some(7));
+    c.wait_text(p, "oh no");
+    c.send(ClientMsg::Restart { pane: p });
+    c.until("runs again", |c| c.events.iter().filter(|e| matches!(e.1, Event::Exited { code: 7 })).count() == 2);
+}
+
+#[test]
+fn missing_command_and_directory_are_explained() {
+    let s = Server::start();
+    let out = s.cli(&["new", "--", "no-such-agent"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no-such-agent"));
+    let out = s.cli(&["new", "--cwd", "/no/such/dir", "--", "cat"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("/no/such/dir"));
+    let ls = s.cli(&["ls"]);
+    assert!(ls.status.success());
+}
+
+#[test]
+fn leaving_a_shell_closes_it() {
+    let s = Server::with(&[], "shell = [\"sh\"]");
+    let mut c = s.client();
+    let p = c.spawn(&[]);
+    c.until("listed", |c| c.pane(p).is_some());
+    c.type_in(p, "exit\r");
+    c.until("gone", |c| c.state.panes.is_empty());
+}
+
+#[test]
+fn an_agent_goes_through_its_states() {
+    let s = Server::start();
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"printf '\033]0;\342\240\202 job\007'; read x
+printf '\033]0;\342\234\263 job\007\033[2J\033[H'
+printf '────────\n Do you want to proceed?\n ❯ 1. Yes\n Esc to cancel · Tab to amend\n'; read x
+printf '\033[2J\033[H\033]0;\342\240\202 job\007'; read x
+printf '\033]0;\342\234\263 job\007'; read x; exit 0"#,
+    );
+    let mut c = s.client();
+    let p = c.spawn(&[agent.to_str().unwrap()]);
+    c.wait_status(p, Status::Working);
+    c.type_in(p, "\r");
+    c.wait_status(p, Status::Blocked);
+    assert!(c.events.contains(&(p, Event::Blocked)));
+    c.type_in(p, "\r");
+    c.wait_status(p, Status::Working);
+    c.type_in(p, "\r");
+    c.wait_status(p, Status::Done);
+    assert_eq!(c.events.iter().filter(|e| e.1 == Event::Blocked).count(), 1, "one alarm per question");
+    c.send(ClientMsg::Seen { pane: p });
+    c.wait_status(p, Status::Idle);
+    c.type_in(p, "\r");
+    c.until("an agent that leaves politely disappears", |c| c.state.panes.is_empty());
+}
+
+#[test]
+fn an_agent_started_inside_a_shell_is_recognized() {
+    let s = Server::start();
+    script(s.path(), "claude", "printf '\\033]0;\\342\\240\\202 job\\007'; sleep 60");
+    let mut c = s.client();
+    let p = c.spawn(&["sh"]);
+    c.type_in(p, &format!("{}/claude\r", s.path().display()));
+    c.until("recognized", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Claude && p.status == Status::Working));
+    assert!(c.pane(p).unwrap().name.starts_with("claude:"));
+}
+
+#[test]
+fn hook_events_update_status() {
+    let s = Server::start();
+    // A fake claude that calls the hook command from the settings file it was given.
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"[ "$1" = --settings ] || { echo "no settings: $*"; sleep 60; }
+fire() { printf '%s' "$1" | "$SNG_BIN" hook; }
+fire '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/x/auth.rs"}}'
+fire '{"hook_event_name":"SubagentStart","agent_id":"a1","agent_type":"Explore"}'
+read x
+fire '{"hook_event_name":"SubagentStop","agent_id":"a1","agent_type":"Explore"}'
+sleep 60"#,
+    );
+    let mut c = s.client();
+    let mut env: Vec<_> = std::env::vars().collect();
+    env.push(("SNG_BIN".into(), BIN.into()));
+    let p = c.spawn_spec(SpawnSpec { argv: vec![agent.to_str().unwrap().into()], env, ..Default::default() });
+    c.until("tool and subagent", |c| {
+        c.pane(p).is_some_and(|p| p.tool == Some(("Edit".into(), "auth.rs".into())) && p.subagents.len() == 1)
+    });
+    c.wait_status(p, Status::Working);
+    c.type_in(p, "\r");
+    c.until("subagent gone", |c| c.pane(p).is_some_and(|p| p.subagents.is_empty()));
+    let settings = std::fs::read_to_string(s.path().join("claude-hooks.json")).unwrap();
+    assert!(settings.contains("PreToolUse"));
+}
+
+#[test]
+fn a_hook_that_calls_for_a_human_is_believed() {
+    // The screen shows nothing we know; Claude itself says that it is waiting.
+    let s = Server::start();
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"printf '\033]0;\342\240\202 job\007'; sleep 0.5; printf '\033]0;\342\234\263 job\007Some dialog nobody has seen before'
+printf '%s' '{"hook_event_name":"PermissionRequest","tool_name":"X"}' | "$SNG_BIN" hook
+read x; sleep 60"#,
+    );
+    let mut c = s.client();
+    let mut env: Vec<_> = std::env::vars().collect();
+    env.push(("SNG_BIN".into(), BIN.into()));
+    let p = c.spawn_spec(SpawnSpec { argv: vec![agent.to_str().unwrap().into()], env, ..Default::default() });
+    c.wait_status(p, Status::Blocked);
+    std::thread::sleep(Duration::from_millis(1200));
+    c.send(ClientMsg::List);
+    c.until("still blocked", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
+    assert!(c.events.contains(&(p, Event::Blocked)) && !c.events.contains(&(p, Event::Done)));
+    c.type_in(p, "\r");
+    c.until("answered", |c| c.pane(p).is_some_and(|p| p.status != Status::Blocked));
+}
+
+#[test]
+fn late_news_of_a_finished_subagent_is_ignored() {
+    // Hooks are separate processes; they can overtake each other.
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    use sng::hooks::HookEvent::*;
+    for event in [SubagentStop { id: "a".into() }, SubagentStart { id: "a".into(), kind: "Explore".into() }, SubagentStart { id: "b".into(), kind: "Plan".into() }] {
+        c.send(ClientMsg::Hook { pane: p, event });
+    }
+    c.until("b", |c| c.pane(p).is_some_and(|p| p.subagents.iter().any(|s| s.id == "b")));
+    assert_eq!(c.pane(p).unwrap().subagents.len(), 1);
+}
+
+#[test]
+fn stop_takes_stubborn_jobs_along() {
+    let mut s = Server::with(&[], "shell = [\"bash\", \"--norc\", \"-i\"]");
+    let mut c = s.client();
+    let p = c.spawn(&[]);
+    c.type_in(p, "sh -c 'trap \"\" HUP; echo pid $$; while :; do sleep 1; done'\r");
+    c.until("the job", |c| c.screens.get(&p).is_some_and(|s| s.iter().any(|l| l.starts_with("pid "))));
+    let pid: i32 = c.screens[&p].iter().find(|l| l.starts_with("pid ")).unwrap()[4..].trim().parse().unwrap();
+    assert!(s.cli(&["stop"]).status.success());
+    s.child.take().unwrap().wait().unwrap();
+    assert!(!is_running(pid), "the job outlived the server");
+}
+
+#[test]
+fn a_reused_port_does_not_look_like_a_server() {
+    // After a crash the address file stays behind, and its port may belong to anyone.
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = Server::with(&[("SNG_TRANSPORT", "tcp")], "");
+    let mut child = s.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(s.path().join("server.addr"), format!("{} {}", foreign.local_addr().unwrap(), "0".repeat(64))).unwrap();
+    assert!(String::from_utf8(s.cli(&["ls"]).stdout).unwrap().contains("nothing is running"));
+    let out = s.cli(&["new", "--", "cat"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.cli(&["stop"]).status.success());
+}
+
+#[test]
+fn a_monstrous_title_locks_nobody_out() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "printf '\\033]0;'; head -c 17000000 /dev/zero | tr '\\0' x; printf '\\007done'; cat"]);
+    c.wait_text(p, "done");
+    let out = s.cli(&["ls"]);
+    assert!(out.status.success() && out.stdout.len() < 1000, "{:?}", out.stderr);
+}
+
+/// A claude that finishes its work with a message, and asks for something when told "ask".
+fn finisher(s: &Server) -> std::path::PathBuf {
+    script(
+        s.path(),
+        "claude",
+        r#"busy() { printf '\033]0;\342\240\202 job\007'; }
+rest() { printf '\033]0;\342\234\263 job\007'; }
+fire() { printf '%s' "$1" | "$SNG_BIN" hook; }
+printf '\033[?2004h'; rest
+while read x; do
+  busy; sleep 0.3
+  case "$x" in
+    *ask*) fire '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}'; rest;;
+    *) echo "heard [$x]" | cat -v; fire '{"hook_event_name":"Stop","last_assistant_message":"All green.\n\nShip it?"}'; rest;;
+  esac
+done"#,
+    )
+}
+
+fn spawn_finisher(s: &Server, c: &mut Client) -> PaneId {
+    let mut env: Vec<_> = std::env::vars().collect();
+    env.push(("SNG_BIN".into(), BIN.into()));
+    c.spawn_spec(SpawnSpec { argv: vec![finisher(s).to_str().unwrap().into()], env, ..Default::default() })
+}
+
+#[test]
+fn the_gist_tells_what_an_agent_wants() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.type_in(p, "go\r");
+    c.wait_status(p, Status::Done);
+    assert_eq!(c.pane(p).unwrap().gist, "Ship it? — All green.");
+    c.type_in(p, "ask\r");
+    c.wait_status(p, Status::Blocked);
+    assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build");
+}
+
+#[test]
+fn peeking_does_not_mark_as_seen() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.until("listed", |c| c.pane(p).is_some());
+    let tab = c.pane(p).unwrap().tab;
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.type_in(p, "go\r");
+    c.wait_status(p, Status::Done); // although it was on screen the whole time
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.send(ClientMsg::List);
+    c.until("still waiting", |c| c.pane(p).is_some_and(|p| p.status == Status::Done));
+    c.send(ClientMsg::Seen { pane: p });
+    c.wait_status(p, Status::Idle);
+}
+
+#[test]
+fn prompt_is_pasted_and_submitted() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    let cat = c.spawn(&["cat"]);
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(ClientMsg::Prompt { panes: vec![p, cat], text: "go on".into() });
+    c.wait_text(p, "heard [");
+    let heard = c.screens[&p].iter().find(|l| l.contains("heard [")).unwrap().clone();
+    assert!(heard.contains("200~go on") && heard.contains("201~"), "as a paste where that is understood: {heard}");
+    c.until("plain where not", |c| c.screens.get(&cat).is_some_and(|s| s.iter().filter(|l| *l == "go on").count() == 2));
+}
+
+#[test]
+fn prompt_spares_agents_that_ask() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.type_in(p, "ask\r");
+    c.wait_status(p, Status::Blocked);
+    c.send(ClientMsg::Prompt { panes: vec![p, 999], text: "yes".into() });
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(ClientMsg::List);
+    c.until("an answer to List", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
+    assert!(!c.screens[&p].iter().any(|l| l.contains("yes")), "text must never answer a dialog: {:?}", c.screens[&p]);
+}
+
+#[test]
+fn hooks_can_be_turned_off() {
+    let s = Server::with(&[], "claude_hooks = false");
+    let agent = script(s.path(), "claude", "echo args [$*]; sleep 60");
+    let mut c = s.client();
+    let p = c.spawn(&[agent.to_str().unwrap()]);
+    c.wait_text(p, "args []");
+}
+
+#[test]
+fn wrong_protocol_version_is_refused_with_advice() {
+    let s = Server::start();
+    let mut stream = sng::transport::connect(s.path()).unwrap();
+    write_msg(&mut stream, &ClientMsg::Hello { version: VERSION + 1 }).unwrap();
+    match read_msg::<ServerMsg>(&mut stream).unwrap() {
+        Some(ServerMsg::Error(e)) => assert!(e.contains("sng stop"), "{e}"),
+        m => panic!("{m:?}"),
+    }
+}
+
+#[test]
+fn stop_and_start_again_at_once() {
+    let s = Server::start();
+    for i in 0..3 {
+        let out = s.cli(&["new", "--", "sleep", "60"]);
+        assert!(out.status.success(), "round {i}: {out:?}");
+        assert!(s.cli(&["stop"]).status.success());
+    }
+}
+
+#[test]
+fn stop_needs_no_handshake() {
+    // So that a new `sng` can end a server left over from an older version.
+    let mut s = Server::start();
+    let mut stream = sng::transport::connect(s.path()).unwrap();
+    write_msg(&mut stream, &ClientMsg::Stop).unwrap();
+    assert_eq!(read_msg::<ServerMsg>(&mut stream).unwrap(), Some(ServerMsg::Ok));
+    let start = Instant::now();
+    while s.child.as_mut().unwrap().try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn cli_kill_accepts_names_and_ids() {
+    let s = Server::start();
+    for n in ["one", "two"] {
+        assert!(s.cli(&["new", "--name", n, "--", "cat"]).status.success());
+    }
+    assert!(s.cli(&["kill", "one"]).status.success());
+    let ls = String::from_utf8(s.cli(&["ls"]).stdout).unwrap();
+    assert!(!ls.contains("one") && ls.contains("two"), "{ls}");
+    let id = ls.lines().find(|l| l.contains("two")).unwrap().split_whitespace().next().unwrap().to_string();
+    assert!(s.cli(&["kill", &id]).status.success());
+    assert!(!s.cli(&["kill", "nobody"]).status.success());
+}
+
+#[test]
+fn hook_command_is_silent_without_a_server() {
+    let out = Command::new(BIN).arg("hook").env("SNG_DIR", "/nonexistent/x").env("SNG_PANE", "1").stdin(std::process::Stdio::null()).output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "never disturbs the agent: {out:?}");
+}
