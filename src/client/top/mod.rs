@@ -429,9 +429,11 @@ impl Top {
             let number = order.iter().position(|o| o == id).map_or(0, |i| i + 1);
             let head = format!("{} {number:>2} ", theme::status_sign(p.status));
             let time = format!(" {:>3} ", crate::cli::duration(p.since_ms + age));
-            let who = (r.w as usize / 4).clamp(8, 26);
+            let who = (r.w as usize / 3).clamp(8, 34);
             let mut at = x + b.text_over(x, y, &head, rgb(c), attr::BOLD);
-            b.text_over(at, y, &cards::short_name(&p.name, who), rgb(theme::WHITE), attr::BOLD);
+            let name = cards::short_name(&p.name, if p.topic.is_empty() { who - 1 } else { (who / 2).max(7) });
+            let used = b.text_over(at, y, &name, rgb(theme::WHITE), attr::BOLD) + 1;
+            b.text_over(at + used, y, &crate::gfx::buffer::fit(&p.topic, (who - 1).saturating_sub(used as usize)), rgb(theme::SLATE), 0);
             at += who as i32;
             at += b.text_over(at, y, &time, rgb(mix(c, theme::WHITE, 0.3)), 0);
             let left = (x + r.w as i32 - at).max(0) as usize;

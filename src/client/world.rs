@@ -156,6 +156,7 @@ pub fn fake_pane(id: PaneId, tab: TabId, name: &str, status: Status) -> PaneInfo
         name: name.into(),
         kind,
         title: String::new(),
+        topic: String::new(),
         cwd: "/home/me/api".into(),
         argv: vec![],
         status,

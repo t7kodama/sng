@@ -60,11 +60,17 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
     let head = format!(" {}{} {} ", if card.marked { "✓ " } else { "" }, card.number, status_sign(p.status));
     let time = if room >= width(&head) + 10 + width(&time) + width(call) { time } else { String::new() };
     let call = if room >= width(&head) + 4 + width(call) { call } else { "" };
-    let name = short_name(&p.name, room.saturating_sub(width(&head) + width(&time) + width(call) + 1));
+    let free = room.saturating_sub(width(&head) + width(&time) + width(call) + 1);
+    // With a topic, the program's name is the first thing to go.
+    let name = if p.topic.is_empty() { short_name(&p.name, free) } else { short_name(&p.name, free.min((free / 2).max(6))) };
     let untold = blocked && call.is_empty();
     let mut at = x + inset;
     at += b.text_over(at, y, &head, rgb(if blocked { theme::WHITE } else { color }), attr::BOLD);
     at += b.text_over(at, y, &format!("{name} "), rgb(theme::WHITE), attr::BOLD);
+    let left = free.saturating_sub(width(&name) + 1);
+    if !p.topic.is_empty() && left >= 5 {
+        at += b.text_over(at, y, &format!("{} ", fit(&p.topic, left)), rgb(mix(color, theme::WHITE, 0.55)), 0);
+    }
     if !call.is_empty() {
         b.text(at, y, call, Style { fg: rgb(theme::WHITE), bg: rgb(theme::RED), attrs: attr::BOLD });
     }
@@ -327,6 +333,24 @@ mod tests {
         assert_eq!(text(latest(&idle, 2, &Kind::Claude)), ["● 完了しました。ファイルを作成し、一覧を確認しました。", "✻ Sautéed for 5s · done 3:11 PM"]);
         let idle = screen(include_str!("../../../tests/screens/codex-idle.txt"));
         assert_eq!(text(latest(&idle, 2, &Kind::Codex)), ["• 完了しました。", "Worked for 3s • 15:13"]);
+    }
+
+    #[test]
+    fn the_topic_tells_neighbors_apart() {
+        let mut info = crate::client::world::fake_pane(1, 1, "claude:api#2", Status::Working);
+        info.topic = "Fix session refresh".into();
+        let show = |w: u16, info: &PaneInfo| {
+            let mut b = Buffer::new(w, 5);
+            let card = Card { number: 2, info, since_ms: 0, screen: None, activity: None, selected: false, marked: false, pulse: 1.0, comet: None };
+            draw(&mut b, Rect { x: 0, y: 0, w, h: 5 }, &card, &|_, _| (0, 0, 0));
+            (0..w).map(|x| b.get(x, 0).ch).collect::<String>()
+        };
+        assert!(show(60, &info).contains("claude:api#2 Fix session refresh"), "{}", show(60, &info));
+        let narrow = show(30, &info);
+        assert!(narrow.contains("api#2 Fix"), "{narrow}");
+        for w in 0..30 {
+            show(w, &info);
+        }
     }
 
     #[test]

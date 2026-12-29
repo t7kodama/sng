@@ -75,7 +75,7 @@ fn answering_brings_up_the_next_one() {
         t.keys(" ");
         for (who, key) in [("ann", "a"), ("bob", "b"), ("cid", "c")] {
             wait_flow(&t, who);
-            std::thread::sleep(Duration::from_millis(350)); // read it
+            std::thread::sleep(Duration::from_millis(600)); // read it
             t.keys(&format!("{key}\r"));
         }
         t.wait("the top screen, once nobody waits", |l| l[0].contains("AGENTS 4") && l[0].contains("FLOW"));
@@ -248,9 +248,17 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
             waits.push(sent.elapsed());
         }
         // Reading takes a person longer than the guard after a switch.
-        std::thread::sleep(Duration::from_millis(330));
-        let type_out = |text: &str| {
+        std::thread::sleep(Duration::from_millis(520));
+        // Hands go on for a moment after the screen has changed, but the eyes notice.
+        let mut changed: Option<Instant> = None;
+        let mut type_out = |text: &str| {
             for ch in text.chars() {
+                if changed.is_none() && !t.screen()[0].chars().take(24).collect::<String>().contains(&format!(" {} ", now.0)) {
+                    changed = Some(Instant::now());
+                }
+                if changed.is_some_and(|c| c.elapsed() > Duration::from_millis(450)) {
+                    return;
+                }
                 t.keys(&ch.to_string());
                 std::thread::sleep(Duration::from_millis(12));
             }

@@ -258,7 +258,8 @@ impl TermView {
         if let Some(p) = current.and_then(|c| world.pane(c)) {
             // The name lights up when the screen has changed: look whom you are talking to.
             let color = mix(status_color(p.status), theme::WHITE, flow.flash);
-            let s = format!(" {} {} {} ", status_sign(p.status), p.name, duration(p.since_ms + age));
+            let topic = if p.topic.is_empty() || b.w < 90 { String::new() } else { format!(" · {}", fit(&p.topic, 36)) };
+            let s = format!(" {} {}{topic}  {} ", status_sign(p.status), p.name, duration(p.since_ms + age));
             x += b.text(x, 0, &s, Style { fg: Color::Rgb(8, 10, 20), bg: rgb(color), attrs: attr::BOLD });
         }
 

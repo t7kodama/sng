@@ -37,6 +37,7 @@ struct Actor {
     size: (usize, usize),
     keys: Receiver<Vec<u8>>,
     codex: bool,
+    seed: usize,
     start: Instant,
     tokens: u64,
 }
@@ -55,7 +56,7 @@ fn main() {
     });
     let seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mood = std::env::var("MOOD").unwrap_or_default();
-    let mut a = Actor { rng: Rng::new(seed), lines: Vec::new(), shown: Vec::new(), size: (80, 24), keys, codex: std::env::var("ACT").as_deref() == Ok("codex"), start: Instant::now(), tokens: 800 };
+    let mut a = Actor { rng: Rng::new(seed), lines: Vec::new(), shown: Vec::new(), size: (80, 24), keys, codex: std::env::var("ACT").as_deref() == Ok("codex"), seed: seed as usize, start: Instant::now(), tokens: 800 };
     a.measure();
     a.say(&["", "\x1b[38;5;174m✻\x1b[0m \x1b[1mactor\x1b[0m — a simulated agent", ""]);
     hook(r#"{"hook_event_name":"UserPromptSubmit"}"#);
@@ -123,7 +124,9 @@ impl Actor {
 
     fn title(&self, busy: bool, i: usize) {
         let sign = if busy { ['⠂', '⠐', '⠈', '⠁'][i % 4] } else { '✳' };
-        print!("\x1b]0;{sign} {}\x07", if self.codex { "web" } else { "Fix session refresh" });
+        const TOPICS: &[&str] = &["Fix session refresh", "決済の再試行", "Search ranking", "型エラーの解消", "Flaky teardown", "通知メールの文面", "Speed up CI", "権限まわりの整理", "Dark mode", "ログの間引き"];
+        let topic = TOPICS[self.seed % TOPICS.len()];
+        print!("\x1b]0;{sign} {topic}{}\x07", if self.codex { " | web" } else { "" });
     }
 
     fn say(&mut self, l: &[&str]) {

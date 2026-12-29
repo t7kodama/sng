@@ -417,6 +417,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         name,
         kind,
         title: String::new(),
+        topic: String::new(),
         cwd: cwd.to_string_lossy().into_owned(),
         argv,
         status,
@@ -766,6 +767,7 @@ impl Core {
                 slot.view = Some(view);
                 if emu.title() != slot.info.title {
                     slot.info.title = emu.title().to_string();
+                    slot.info.topic = detect::topic(&slot.info.kind, emu.title(), &slot.info.cwd);
                     self.version += 1;
                 }
             }

@@ -813,10 +813,9 @@ impl App {
         let mut seen = std::collections::HashSet::new();
         let rows = order.into_iter().filter(|p| seen.insert(*p)).filter_map(|id| {
             let p = self.world.pane(id)?;
-            let title = p.title.trim_start_matches(|c: char| !c.is_alphanumeric());
             let place = p.cwd.replace(&*crate::paths::home().to_string_lossy(), "~");
             let gist = cards::gist(p, self.world.screens.get(&id));
-            let about: Vec<&str> = [gist.as_str(), title, &place].into_iter().filter(|s| !s.is_empty()).collect();
+            let about: Vec<&str> = [p.topic.as_str(), &gist, &place].into_iter().filter(|s| !s.is_empty()).collect();
             Some(Candidate { pane: id, sign: theme::status_sign(p.status), color: theme::status_color(p.status), name: p.name.clone(), about: about.join("  ·  ") })
         });
         self.dialog = Some(Dialog::find(rows.collect()));

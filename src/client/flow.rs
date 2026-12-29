@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// Without a key for this long, the human has finished answering.
 pub const SILENCE: Duration = Duration::from_millis(500);
 /// Nobody reads a new screen faster than this; such keys were meant for the last one.
-pub const GUARD: Duration = Duration::from_millis(300);
+pub const GUARD: Duration = Duration::from_millis(500);
 /// A run of keys ends with a pause of this length.
 const PAUSE: Duration = Duration::from_millis(250);
 /// A request has to last this long before the screen changes for it.
@@ -362,7 +362,7 @@ mod tests {
     fn an_answer_after_the_guard_is_taken_at_once() {
         let mut s = Sim::new(&[(Blocked, 10)]);
         s.flow.start(s.now, &s.world);
-        s.wait(301);
+        s.wait(501);
         assert!(s.key());
     }
 

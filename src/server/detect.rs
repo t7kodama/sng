@@ -71,6 +71,22 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
     bottom.iter().any(|l| l.starts_with('›')).then_some(Status::Idle)
 }
 
+/// What a session is about, as far as its title tells: with many sessions in the same
+/// folder, this is what tells them apart.
+pub fn topic(kind: &Kind, title: &str, cwd: &str) -> String {
+    let place = cwd.rsplit(['/', '\\']).next().unwrap_or_default();
+    let plain = |s: &str| s.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~' && c != '/').trim().to_string();
+    let parts: Vec<String> = match kind {
+        Kind::Codex => title.split(" | ").filter(|s| !s.contains("Action Required")).map(plain).collect(),
+        _ => vec![plain(title)],
+    };
+    let says_something = |s: &&String| {
+        let folder = s.ends_with(place) && (s.contains('~') || s.contains('/') || s.contains('\\') || *s == place);
+        !s.is_empty() && !folder && !matches!(s.to_lowercase().as_str(), "claude code" | "claude" | "codex" | "~")
+    };
+    parts.iter().find(says_something).cloned().unwrap_or_default()
+}
+
 fn is_braille(c: char) -> bool {
     ('\u{2800}'..='\u{28FF}').contains(&c)
 }
@@ -248,6 +264,21 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(claude("✳ Claude Code", auto), Some(Status::Blocked));
         let plan = "────────────\n Ready to code?\n\n Would you like to proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No, keep planning\n\n ctrl-g to edit in Vim";
         assert_eq!(claude("✳ Claude Code", plan), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn topics_come_from_titles() {
+        let t = |k, title| topic(&k, title, "/home/me/web");
+        assert_eq!(t(Kind::Claude, "✳ Fix session refresh"), "Fix session refresh");
+        assert_eq!(t(Kind::Claude, "⠂ ログインを直す"), "ログインを直す");
+        assert_eq!(t(Kind::Claude, "✳ Claude Code"), "");
+        assert_eq!(t(Kind::Codex, "⠧ add tests | web"), "add tests");
+        assert_eq!(t(Kind::Codex, "[ ! ] Action Required | add tests | web"), "add tests");
+        assert_eq!(t(Kind::Codex, "web"), "");
+        assert_eq!(t(Kind::Other, "vim main.rs"), "vim main.rs");
+        assert_eq!(t(Kind::Other, "~/web"), "");
+        assert_eq!(t(Kind::Other, "me@host: ~/web"), "", "a shell prompt is not a topic");
+        assert_eq!(t(Kind::Claude, ""), "");
     }
 
     #[test]

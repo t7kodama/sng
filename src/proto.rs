@@ -92,6 +92,8 @@ pub struct PaneInfo {
     pub name: String,
     pub kind: Kind,
     pub title: String,
+    /// What the session is about, if its title says so.
+    pub topic: String,
     pub cwd: String,
     pub argv: Vec<String>,
     pub status: Status,
