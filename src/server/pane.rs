@@ -202,6 +202,7 @@ impl Pane {
 /// What was running in a pane when it was hung up on.
 #[derive(Default)]
 pub struct Jobs {
+    #[cfg(unix)]
     groups: Vec<i32>,
     exited: Option<Arc<AtomicBool>>,
 }

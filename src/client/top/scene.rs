@@ -305,6 +305,11 @@ impl Scene {
                 channel(&mut p, &path, self.time + *id as f32 * 0.37, level(world.rate(*id) / 10.0), light(status_color(info.status)), broken);
             }
         }
+        for (id, r) in cards {
+            if let Some(info) = world.pane(*id).filter(|_| lit >= 1.0) {
+                satellites(&mut p, *r, info.subagents.len(), self.time + *id as f32);
+            }
+        }
         for w in &self.waves {
             let left = 1.0 - w.age / w.life;
             let r = w.speed * w.age.powf(0.8);
@@ -394,6 +399,30 @@ impl Scene {
     }
 }
 
+
+/// Subagents circle the card of the agent that sent them out.
+fn satellites(p: &mut Pixels, r: Rect, n: usize, time: f32) {
+    let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, (r.y * 2 + r.h) as f32);
+    let (rx, ry) = (r.w as f32 * 0.5 + 3.5, r.h as f32 + 4.0);
+    // Around a rectangle rather than through it: a rounded, not quite elliptic orbit.
+    let at = |a: f32| {
+        let round = |v: f32| v.signum() * v.abs().powf(0.45);
+        (cx + rx * round(a.cos()), cy + ry * round(a.sin()))
+    };
+    let color = light(theme::VIOLET);
+    for i in 0..n.min(8) {
+        let a = time * 1.5 + i as f32 * std::f32::consts::TAU / n.min(8) as f32;
+        const TAIL: usize = 14;
+        for k in 0..TAIL {
+            let t = 1.0 - k as f32 / TAIL as f32;
+            p.streak(at(a - k as f32 * 0.055), at(a - (k + 1) as f32 * 0.055), dim(color, 0.9 * t * t), dim(color, 0.8 * t * t));
+        }
+        let (x, y) = at(a);
+        p.splat(x, y, [1.5, 1.4, 1.8]);
+        p.splat(x + 0.6, y, dim(color, 0.8));
+        p.splat(x - 0.6, y, dim(color, 0.8));
+    }
+}
 
 /// Two beams of light along the axis, for when it gets really busy.
 fn jets(p: &mut Pixels, hole: &Hole, power: f32, time: f32) {

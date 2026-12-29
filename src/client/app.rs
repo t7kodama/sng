@@ -30,6 +30,7 @@ enum Msg {
     Server(ServerMsg),
     Gone,
     /// Someone asked the program to end.
+    #[cfg(unix)]
     Quit,
     /// A frame has reached the terminal, after this long.
     Written(Duration),
@@ -456,6 +457,7 @@ impl App {
 
     fn handle(&mut self, m: Msg) -> Result<()> {
         match m {
+            #[cfg(unix)]
             Msg::Quit => self.quit = Some(String::new()),
             Msg::Gone => self.quit = Some("lost the server".into()),
             Msg::Server(m) => self.server(m)?,
