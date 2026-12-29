@@ -173,8 +173,7 @@ impl Dialog {
             Dialog::Help { .. } => Outcome::Close,
             Dialog::Confirm { act, .. } => match e.code {
                 KeyCode::Char('y' | 'Y') => Outcome::Do(act.clone()),
-                KeyCode::Char('n' | 'N') => Outcome::Close,
-                _ => Outcome::Stay,
+                _ => Outcome::Close,
             },
             Dialog::Rename { pane, name } => {
                 if e.code != KeyCode::Enter {
@@ -554,8 +553,10 @@ mod tests {
     #[test]
     fn confirm_needs_an_explicit_yes() {
         let mut d = Dialog::confirm("end alpha?", ClientMsg::Kill { pane: 1 });
-        assert_eq!(press(&mut d, KeyCode::Char('q')), Outcome::Stay);
-        assert_eq!(press(&mut d, KeyCode::Char('n')), Outcome::Close);
+        // Someone who was typing something else must not get as far as a "y" in it.
+        for other in [KeyCode::Char('q'), KeyCode::Char('n'), KeyCode::Enter, KeyCode::Char(' ')] {
+            assert_eq!(press(&mut d, other), Outcome::Close, "{other:?}");
+        }
         assert_eq!(press(&mut d, KeyCode::Char('y')), Outcome::Do(ClientMsg::Kill { pane: 1 }));
     }
 

@@ -20,6 +20,7 @@ use anyhow::{bail, Result};
 use crossterm::event::{self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +29,8 @@ enum Msg {
     Input(Input),
     Server(ServerMsg),
     Gone,
+    /// Someone asked the program to end.
+    Quit,
     /// A frame has reached the terminal, after this long.
     Written(Duration),
 }
@@ -35,6 +38,19 @@ enum Msg {
 /// How long the prefix may wait before we show what could follow it.
 const HINT: Duration = Duration::from_millis(700);
 const TOAST: Duration = Duration::from_secs(5);
+/// Silence that shows that the human has noticed that their terminal is gone.
+const QUIET: Duration = Duration::from_millis(700);
+/// How long to keep keys for an agent that takes its time to start.
+const HOLD: Duration = Duration::from_secs(4);
+/// Shortest time between two clipboard writes by applications.
+const CLIPBOARD_REST: Duration = Duration::from_millis(250);
+
+/// Input that belongs to a pane that does not exist yet.
+struct Held {
+    since: Instant,
+    pane: Option<PaneId>,
+    inputs: Vec<Input>,
+}
 
 struct App {
     conn: Conn,
@@ -59,6 +75,15 @@ struct App {
     awaited: Option<TabId>,
     /// The pane we asked the server to focus, until it says so too.
     focusing: Option<(PaneId, Instant)>,
+    /// Set when the pane in use ends by itself. Whoever is still typing does not mean
+    /// the thing that has taken its place, so keys are dropped until they pause.
+    hush: Option<Instant>,
+    /// A pane that ends because we asked for it.
+    ending: Option<PaneId>,
+    held: Option<Held>,
+    /// The pane that was told that it has the focus.
+    told: Option<PaneId>,
+    clipboard_at: Instant,
     /// Extra bytes for the terminal: notifications, clipboard.
     extra: Vec<u8>,
     dirty: bool,
@@ -87,6 +112,13 @@ pub fn run(config: Config) -> Result<()> {
             let _ = tx.send(Msg::Gone);
         });
     }
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+        let tx = tx.clone();
+        thread::spawn(move || signals.forever().try_for_each(|_| tx.send(Msg::Quit)));
+    }
     thread::spawn(move || read_input(tx));
 
     let size = crossterm::terminal::size()?;
@@ -108,6 +140,11 @@ pub fn run(config: Config) -> Result<()> {
         open_spawned: false,
         awaited: None,
         focusing: None,
+        hush: None,
+        ending: None,
+        held: None,
+        told: None,
+        clipboard_at: Instant::now() - CLIPBOARD_REST,
         extra: Vec::new(),
         dirty: true,
         quit: None,
@@ -130,10 +167,11 @@ pub fn run(config: Config) -> Result<()> {
 fn writer(done: Sender<Msg>) -> SyncSender<Vec<u8>> {
     let (tx, rx) = sync_channel::<Vec<u8>>(1);
     thread::spawn(move || {
-        let mut out = std::io::stdout().lock();
         for frame in rx {
             let start = Instant::now();
-            if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
+            // Not longer than for one frame: whoever restores the terminal needs it too.
+            let mut out = std::io::stdout().lock();
+            if RESTORED.load(Ordering::SeqCst) || out.write_all(&frame).and_then(|_| out.flush()).is_err() {
                 break;
             }
             if done.send(Msg::Written(start.elapsed())).is_err() {
@@ -150,13 +188,15 @@ fn read_input(tx: Sender<Msg>) {
     let zero = Duration::ZERO;
     while let Ok(first) = event::read() {
         let mut batch = vec![first];
-        while batch.len() < 4096 && matches!(event::poll(zero), Ok(true)) {
+        // On Windows a paste comes as keys, with small gaps; get all of it.
+        let gap = |n: usize| if cfg!(windows) && n > 8 { Duration::from_millis(25) } else { zero };
+        while batch.len() < 65_536 && matches!(event::poll(gap(batch.len())), Ok(true)) {
             match event::read() {
                 Ok(e) => batch.push(e),
                 Err(_) => break,
             }
         }
-        let batch = if cfg!(windows) { gather_paste(batch) } else { batch };
+        let batch = if cfg!(windows) { gather_paste(batch.into_iter().map(altgr).collect()) } else { batch };
         for e in batch {
             if tx.send(Msg::Input(e)).is_err() {
                 return;
@@ -164,6 +204,13 @@ fn read_input(tx: Sender<Msg>) {
         }
     }
     let _ = tx.send(Msg::Gone);
+}
+
+fn altgr(i: Input) -> Input {
+    match i {
+        Input::Key(k) => Input::Key(super::keys::resolve_altgr(k)),
+        i => i,
+    }
 }
 
 /// The Windows console delivers a paste as a burst of key presses. Typed one by one, the
@@ -187,6 +234,9 @@ fn gather_paste(batch: Vec<Input>) -> Vec<Input> {
     }
 }
 
+/// Set once the terminal is back in its old state; nothing may be painted after that.
+static RESTORED: AtomicBool = AtomicBool::new(false);
+
 /// Puts the user's terminal into our state, and back again however we leave.
 struct TerminalGuard {
     keyboard: bool,
@@ -198,32 +248,37 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut out = std::io::stdout();
         let keyboard = !cfg!(windows) && supports_keyboard_enhancement().unwrap_or(false);
+        out.write_all(b"\x1b[22;2t")?; // remember the title
         execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetTitle("SINGULARITY"))?;
         if keyboard {
             execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         }
         let old = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            TerminalGuard { keyboard }.leave();
+            leave(keyboard);
             old(info);
         }));
         Ok(TerminalGuard { keyboard })
     }
+}
 
-    fn leave(&self) {
-        use crossterm::{cursor::*, event::*, execute, terminal::*};
-        let mut out = std::io::stdout();
-        if self.keyboard {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(out, DisableFocusChange, DisableBracketedPaste, DisableMouseCapture, SetCursorStyle::DefaultUserShape, Show, LeaveAlternateScreen);
-        let _ = disable_raw_mode();
+fn leave(keyboard: bool) {
+    use crossterm::{cursor::*, event::*, execute, terminal::*};
+    let mut out = std::io::stdout().lock();
+    if RESTORED.swap(true, Ordering::SeqCst) {
+        return;
     }
+    if keyboard {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(out, DisableFocusChange, DisableBracketedPaste, DisableMouseCapture, SetCursorStyle::DefaultUserShape, Show, LeaveAlternateScreen);
+    let _ = out.write_all(b"\x1b[23;2t").and_then(|_| out.flush());
+    let _ = disable_raw_mode();
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        self.leave();
+        leave(self.keyboard);
     }
 }
 
@@ -299,6 +354,9 @@ impl App {
             if self.prefixed.is_some_and(|t| t.elapsed() > HINT) {
                 self.dirty = true;
             }
+            if self.held.as_ref().is_some_and(|h| h.since.elapsed() > HOLD) {
+                self.held = None;
+            }
             if self.term.is_none() || self.transition.is_some() {
                 self.top.update(dt.min(0.25), &self.world, self.size);
             }
@@ -309,6 +367,10 @@ impl App {
                 frame = Buffer::new(self.size.0, self.size.1);
             }
             let cursor = self.draw(&mut frame);
+            #[cfg(debug_assertions)] // for the test of what a crash leaves behind
+            if std::env::var_os("SNG_TEST_PANIC").is_some() {
+                panic!("injected");
+            }
             // On a terminal that struggles, ignore ever larger color changes.
             let tolerance = if self.term.is_some() && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
             let mut bytes = painter.present(&frame, cursor, tolerance);
@@ -385,16 +447,56 @@ impl App {
         self.dirty = true;
     }
 
+    fn copied(&mut self, text: &str) {
+        let n = text.chars().count();
+        self.toast(tr("copied {} characters", "{} 文字をコピーしました").replace("{}", &n.to_string()), theme::GREEN);
+    }
+
     // ------------------------------------------------------------ messages
 
     fn handle(&mut self, m: Msg) -> Result<()> {
         match m {
+            Msg::Quit => self.quit = Some(String::new()),
             Msg::Gone => self.quit = Some("lost the server".into()),
             Msg::Server(m) => self.server(m)?,
             Msg::Input(i) => self.input(i)?,
             Msg::Written(_) => {}
         }
+        self.release_held()?;
+        self.report_focus()
+    }
+
+    /// Hands kept input to the pane it was meant for, once that is on screen.
+    fn release_held(&mut self) -> Result<()> {
+        let ready = self.held.as_ref().and_then(|h| h.pane).is_some_and(|p| self.term.is_some() && self.current() == Some(p) && self.world.screens.contains_key(&p));
+        if ready {
+            for i in self.held.take().map(|h| h.inputs).unwrap_or_default() {
+                self.input(i)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Tells applications that care whether they are being looked at.
+    fn report_focus(&mut self) -> Result<()> {
+        let cares = |p: &PaneId| self.world.screens.get(p).is_some_and(|s| s.modes & mode::FOCUS != 0);
+        let now = self.term.as_ref().filter(|_| self.window_focused).and_then(|t| t.focus(&self.world)).filter(cares);
+        if now == self.told {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut self.told, now).filter(|p| self.world.screens.get(p).is_some_and(|s| s.modes & mode::FOCUS != 0));
+        for (pane, data) in [(before, b"\x1b[O"), (now, b"\x1b[I")] {
+            if let Some(pane) = pane {
+                self.conn.send(&ClientMsg::Report { pane, data: data.to_vec() })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The pane that gets the keys, while its application runs.
+    fn in_use(&self) -> Option<PaneId> {
+        let pane = self.term.as_ref()?.focus(&self.world)?;
+        self.world.pane(pane).filter(|p| p.exit_code.is_none()).map(|p| p.id)
     }
 
     /// Sends a request. A change of focus takes effect here at once: the next key must not
@@ -420,17 +522,30 @@ impl App {
     }
 
     fn server(&mut self, m: ServerMsg) -> Result<()> {
+        let used = self.in_use();
         self.world.apply(&m);
         if matches!(m, ServerMsg::State(_)) {
             self.keep_focus();
+            let ended = used.filter(|u| self.world.pane(*u).is_none_or(|p| p.exit_code.is_some()));
+            if ended.is_some() && ended != self.ending {
+                self.hush = Some(Instant::now());
+            }
         }
         match m {
             ServerMsg::Bye => self.quit = Some(String::new()),
-            ServerMsg::Error(e) => self.toast(e, theme::RED),
+            ServerMsg::Error(e) => {
+                self.held = None;
+                self.toast(e, theme::RED);
+            }
             ServerMsg::Spawned { pane, tab } => {
+                if let Some(h) = &mut self.held {
+                    h.pane = Some(pane);
+                }
                 if std::mem::take(&mut self.open_spawned) {
                     self.awaited = Some(tab);
                     self.open_tab(tab, pane)?;
+                } else {
+                    self.send(ClientMsg::Focus { pane })?;
                 }
             }
             ServerMsg::State(_) => {
@@ -464,8 +579,13 @@ impl App {
     /// Calls the human, unless they are looking at the pane already.
     fn announce(&mut self, pane: PaneId, event: &Event) {
         if let Event::Clipboard(text) = event {
-            self.extra.extend(notify::osc52(text));
-            notify::copy_natively(text.clone());
+            // Only what the human is working in, at a human pace, and never in silence.
+            // The terminal's own rules for this apply as well.
+            if self.config.clipboard && self.window_focused && self.in_use() == Some(pane) && self.clipboard_at.elapsed() > CLIPBOARD_REST {
+                self.clipboard_at = Instant::now();
+                self.extra.extend(notify::osc52(text));
+                self.copied(text);
+            }
             return;
         }
         let looking = self.window_focused && self.term.as_ref().is_some_and(|t| self.world.tab(t.tab).is_some_and(|t| t.root.contains(pane)));
@@ -591,8 +711,7 @@ impl App {
             Act::Open(p) => self.open(p),
             Act::Send(m) => self.send(m),
             Act::Copy(text) => {
-                let n = text.chars().count();
-                self.toast(tr("copied {} characters", "{} 文字をコピーしました").replace("{}", &n.to_string()), theme::GREEN);
+                self.copied(&text);
                 self.extra.extend(notify::osc52(&text));
                 notify::copy_natively(text);
                 Ok(())
@@ -603,6 +722,19 @@ impl App {
     // ------------------------------------------------------------ input
 
     fn input(&mut self, i: Input) -> Result<()> {
+        let typed = matches!(&i, Input::Paste(_)) || matches!(&i, Input::Key(k) if k.kind != KeyEventKind::Release);
+        if typed && self.dialog.is_none() {
+            let prefix = matches!(&i, Input::Key(k) if (k.code, k.modifiers) == self.prefix);
+            if let Some(h) = &mut self.held {
+                h.inputs.push(i);
+                return Ok(());
+            }
+            if self.hush.is_some_and(|t| t.elapsed() < QUIET) && !prefix {
+                self.hush = Some(Instant::now());
+                return Ok(());
+            }
+            self.hush = None;
+        }
         match i {
             Input::Resize(w, h) => {
                 self.size = (w, h);
@@ -632,6 +764,9 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) -> Result<()> {
+        if k.modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META) {
+            return Ok(()); // meant for the window system, not a letter
+        }
         if let Some(d) = &mut self.dialog {
             let o = d.key(&k);
             return self.outcome(o);
@@ -663,6 +798,11 @@ impl App {
             Outcome::Do(m) => {
                 self.dialog = None;
                 self.open_spawned = matches!(&m, ClientMsg::Spawn(s) if s.split.is_none());
+                match &m {
+                    ClientMsg::Spawn(_) => self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() }),
+                    ClientMsg::Kill { pane } => self.ending = Some(*pane),
+                    _ => {}
+                }
                 self.conn.send(&m)?;
             }
         }

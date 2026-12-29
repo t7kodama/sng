@@ -141,16 +141,18 @@ fn kill(args: &[String]) -> Result<()> {
 }
 
 fn stop() -> Result<()> {
-    let Ok(mut stream) = transport::connect(&paths::runtime()) else {
+    let dir = paths::runtime();
+    if !transport::alive(&dir) {
         println!("nothing is running");
         return Ok(());
-    };
+    }
+    let mut stream = transport::connect(&dir).context("the server does not answer")?;
     // No handshake, so this also ends a server of another version.
     write_msg(&mut stream, &ClientMsg::Stop)?;
     // Wait until it is really gone, so `sng stop && sng` works.
     let start = Instant::now();
-    while transport::connect(&paths::runtime()).is_ok() {
-        if start.elapsed() > Duration::from_secs(5) {
+    while transport::alive(&dir) {
+        if start.elapsed() > Duration::from_secs(8) {
             bail!("the server does not stop");
         }
         std::thread::sleep(Duration::from_millis(30));

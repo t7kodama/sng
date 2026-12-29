@@ -22,6 +22,12 @@ fn claude(title: &str, screen: &[String]) -> Option<Status> {
     // Dialogs are drawn below the last rule; everything above it is conversation.
     let rule = screen.iter().rposition(|l| is_rule(l));
     let dialog = tail(&screen[rule.map_or(0, |i| i + 1)..], 30);
+    // Nearly all dialogs end in a line that offers to cancel. The input box never does.
+    let footer = &dialog[dialog.len().saturating_sub(2)..];
+    let asks = ["would you like to proceed?", "do you want to proceed?"].iter().any(|s| has(&dialog, s));
+    if has(footer, "esc to cancel") || (asks && dialog.iter().any(|l| l.trim_start().starts_with('❯'))) {
+        return Some(Status::Blocked);
+    }
     if has(&dialog, "esc to cancel") && ["enter to confirm", "enter to select", "do you want to proceed?", "do you want to", "requests your input", "run a dynamic workflow?", "tab to amend"].iter().any(|s| has(&dialog, s)) {
         return Some(Status::Blocked);
     }
@@ -234,6 +240,14 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(x(include_str!("../../tests/screens/codex-idle.txt")), Some(Status::Idle));
         assert_eq!(x(include_str!("../../tests/screens/codex-working.txt")), Some(Status::Working));
         assert_eq!(x(include_str!("../../tests/screens/codex-permission.txt")), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn dialogs_with_unknown_wording_are_blocked() {
+        let auto = include_str!("../../tests/screens/claude-auto-mode-dialog.txt");
+        assert_eq!(claude("✳ Claude Code", auto), Some(Status::Blocked));
+        let plan = "────────────\n Ready to code?\n\n Would you like to proceed?\n\n ❯ 1. Yes, and auto-accept edits\n   2. No, keep planning\n\n ctrl-g to edit in Vim";
+        assert_eq!(claude("✳ Claude Code", plan), Some(Status::Blocked));
     }
 
     #[test]

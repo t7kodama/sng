@@ -26,7 +26,7 @@ impl Server {
         std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
         s.child = Some(s.command(&["server"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let start = Instant::now();
-        while transport::connect(s.path()).is_err() {
+        while !transport::alive(s.path()) || transport::connect(s.path()).is_err() {
             assert!(start.elapsed() < Duration::from_secs(5), "server did not come up");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -146,6 +146,14 @@ impl Client {
     pub fn type_in(&mut self, pane: PaneId, s: &str) {
         self.send(ClientMsg::Input { pane, data: s.as_bytes().to_vec() });
     }
+}
+
+/// Whether a process still runs. One that is dead but not yet collected by its parent (or,
+/// in a container, by a lazy init) does not.
+#[cfg(unix)]
+pub fn is_running(pid: i32) -> bool {
+    let zombie = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().is_ok_and(|o| o.stdout.starts_with(b"Z"));
+    unsafe { libc::kill(pid, 0) == 0 && !zombie }
 }
 
 /// Writes an executable script and returns its path.

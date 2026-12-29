@@ -13,6 +13,12 @@ use std::time::Instant;
 
 /// How many characters of real output a beat carries for the visuals.
 const SAMPLE_CHARS: usize = 96;
+/// Applications can make these as long as they like; nobody needs them longer.
+const MAX_TITLE: usize = 256;
+const MAX_COMBINING: usize = 8;
+const MAX_CLIPBOARD: usize = 1 << 20;
+/// The parser collects a control string until it ends. If it never does, give up here.
+const MAX_STRING: usize = 4 << 20;
 
 pub struct Emulator {
     term: Term<Sink>,
@@ -96,8 +102,22 @@ impl Emulator {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.counter.feed(bytes);
-        self.parser.advance(&mut self.term, bytes);
+        let mut from = 0;
+        for (i, b) in bytes.iter().enumerate() {
+            let before = self.counter.overlong();
+            self.counter.byte(*b);
+            match (before, self.counter.overlong()) {
+                (false, true) => {
+                    self.parser.advance(&mut self.term, &bytes[from..i]);
+                    self.parser = Processor::new(); // forgets the string
+                }
+                (true, false) => from = i + 1,
+                _ => {}
+            }
+        }
+        if !self.counter.overlong() {
+            self.parser.advance(&mut self.term, &bytes[from..]);
+        }
         self.handle_events();
         self.generation += 1;
     }
@@ -128,10 +148,10 @@ impl Emulator {
                     let size = WindowSize { num_lines: self.size.rows as u16, num_cols: self.size.cols as u16, cell_width: 8, cell_height: 16 };
                     out.extend_from_slice(reply(size).as_bytes());
                 }
-                Event::Title(t) => self.title = t,
+                Event::Title(t) => self.title = t.chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect(),
                 Event::ResetTitle => self.title.clear(),
                 Event::Bell => self.signals.bell = true,
-                Event::ClipboardStore(_, text) => self.signals.clipboard = Some(text),
+                Event::ClipboardStore(_, text) if text.len() <= MAX_CLIPBOARD => self.signals.clipboard = Some(text),
                 _ => {}
             }
         }
@@ -243,6 +263,9 @@ fn convert(c: &TermCell) -> Cell {
     if f.contains(Flags::WRAPLINE) {
         attrs |= attr::WRAPPED;
     }
+    if f.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+        attrs |= attr::PAD;
+    }
     if f.intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE | Flags::DOTTED_UNDERLINE | Flags::DASHED_UNDERLINE) {
         attrs |= attr::UNDERLINE;
     }
@@ -251,7 +274,7 @@ fn convert(c: &TermCell) -> Cell {
         fg: convert_color(c.fg),
         bg: convert_color(c.bg),
         attrs,
-        extra: c.zerowidth().map(|z| z.iter().collect::<String>().into_boxed_str()),
+        extra: c.zerowidth().map(|z| z.iter().take(MAX_COMBINING).collect::<String>().into_boxed_str()),
     }
 }
 
@@ -304,6 +327,8 @@ struct Counter {
     chars: u32,
     sample: String,
     sampled: usize,
+    /// Bytes of the control string being received.
+    string: usize,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -313,22 +338,27 @@ enum Scan {
     Escape,
     Csi,
     /// OSC, DCS and friends: until BEL or ST.
-    Text2End,
-    Text2EndEscape,
+    String,
+    StringEscape,
 }
 
 impl Counter {
-    fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state = match (self.state, b) {
-                (Scan::Text2End, 0x07) => Scan::Text,
-                (Scan::Text2End, 0x1b) => Scan::Text2EndEscape,
-                (Scan::Text2End, _) => Scan::Text2End,
-                (Scan::Text2EndEscape, b'\\') => Scan::Text,
-                (Scan::Text2EndEscape, _) => Scan::Text2End,
+    /// Inside a control string that is too long to be meant seriously.
+    fn overlong(&self) -> bool {
+        self.string > MAX_STRING
+    }
+
+    fn byte(&mut self, b: u8) {
+        self.state = {
+            match (self.state, b) {
+                (Scan::String, 0x07) => Scan::Text,
+                (Scan::String, 0x1b) => Scan::StringEscape,
+                (Scan::String, _) => Scan::String,
+                (Scan::StringEscape, b'\\') => Scan::Text,
+                (Scan::StringEscape, _) => Scan::String,
                 (_, 0x1b) => Scan::Escape,
                 (Scan::Escape, b'[') => Scan::Csi,
-                (Scan::Escape, b']' | b'P' | b'_' | b'^' | b'X') => Scan::Text2End,
+                (Scan::Escape, b']' | b'P' | b'_' | b'^' | b'X') => Scan::String,
                 (Scan::Escape, 0x20..=0x2f) => Scan::Escape,
                 (Scan::Escape, _) => Scan::Text,
                 (Scan::Csi, 0x40..=0x7e) => Scan::Text,
@@ -337,7 +367,11 @@ impl Counter {
                     self.text(b);
                     Scan::Text
                 }
-            };
+            }
+        };
+        match self.state {
+            Scan::String | Scan::StringEscape => self.string += 1,
+            _ => self.string = 0,
         }
     }
 
@@ -510,6 +544,31 @@ mod tests {
         let (n, sample) = e.take_beat();
         assert_eq!((n, sample.as_str()), (4, "abcあ"));
         assert_eq!(e.take_beat().0, 0);
+    }
+
+    #[test]
+    fn oversized_strings_are_cut_or_dropped() {
+        let mut e = emu(20, 2);
+        e.feed(format!("\x1b]0;{}\x07", "日".repeat(5000)).as_bytes());
+        assert_eq!(e.title().chars().count(), MAX_TITLE);
+        e.feed(b"\x1b]0;");
+        for _ in 0..200 {
+            e.feed(&[b'x'; 64 * 1024]);
+        }
+        e.feed(b"\x07ok");
+        assert_eq!(text(&e.view().lines[0]), "ok", "text after an endless sequence is shown again");
+        assert!(e.title().chars().count() <= MAX_TITLE);
+        let mut e = emu(20, 2);
+        e.feed(format!("a{}", "\u{0301}".repeat(1000)).as_bytes());
+        assert!(e.view().lines[0][0].extra.as_ref().unwrap().chars().count() <= MAX_COMBINING);
+    }
+
+    #[test]
+    fn padding_before_a_wrapped_wide_character_is_marked() {
+        let mut e = emu(5, 3);
+        e.feed("日本語".as_bytes());
+        let v = e.view();
+        assert_eq!(v.lines[0][4].attrs, attr::PAD | attr::WRAPPED);
     }
 
     #[test]

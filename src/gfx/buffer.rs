@@ -251,7 +251,7 @@ impl Painter {
             if at != Some(x) {
                 let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
             }
-            self.set_pen(Style { fg: cell.fg, bg: cell.bg, attrs: cell.attrs & !attr::WRAPPED }, out);
+            self.set_pen(Style { fg: cell.fg, bg: cell.bg, attrs: cell.attrs & !(attr::WRAPPED | attr::PAD) }, out);
             out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
             if let Some(e) = &cell.extra {
                 out.push_str(e);

@@ -31,6 +31,8 @@ pub struct TermView {
     band: Vec<(u16, u16, Act)>,
     selection: Option<Selection>,
     drag: Option<Drag>,
+    /// The screen being selected from, as it was when the button went down.
+    held: Option<(PaneId, Screen)>,
     clicks: (u8, u16, u16, Instant),
 }
 
@@ -79,7 +81,7 @@ impl Selection {
                 x0 = x0.saturating_sub(1);
             }
             let mut line = String::new();
-            for c in row.iter().take((x1 as usize).saturating_add(1)).skip(x0).filter(|c| c.ch != '\0') {
+            for c in row.iter().take((x1 as usize).saturating_add(1)).skip(x0).filter(|c| c.ch != '\0' && c.attrs & attr::PAD == 0) {
                 line.push(c.ch);
                 line.extend(c.extra.iter().flat_map(|e| e.chars()));
             }
@@ -95,7 +97,7 @@ impl Selection {
 
 impl TermView {
     pub fn new(tab: TabId) -> TermView {
-        TermView { tab, size: (0, 0), band: Vec::new(), selection: None, drag: None, clicks: (0, 0, 0, Instant::now()) }
+        TermView { tab, size: (0, 0), band: Vec::new(), selection: None, drag: None, held: None, clicks: (0, 0, 0, Instant::now()) }
     }
 
     /// Where panes go on a terminal of this size.
@@ -123,7 +125,8 @@ impl TermView {
         let focus = self.focus(world);
         let mut cursor = None;
         for (id, r) in self.panes(world) {
-            let Some(s) = world.screens.get(&id) else { continue };
+            let held = self.held.as_ref().filter(|h| h.0 == id).map(|h| &h.1);
+            let Some(s) = held.or(world.screens.get(&id)) else { continue };
             let selection = self.selection.filter(|x| x.pane == id);
             draw_screen(s, r, selection, b);
             if s.offset > 0 {
@@ -228,7 +231,7 @@ impl TermView {
     pub fn key(&mut self, e: &KeyEvent, world: &World) -> Vec<Act> {
         let Some(id) = self.focus(world) else { return Vec::new() };
         let Some(s) = world.screens.get(&id) else { return Vec::new() };
-        self.selection = None;
+        (self.selection, self.drag, self.held) = (None, None, None);
         if world.pane(id).is_some_and(|p| p.exit_code.is_some()) {
             return match e.code {
                 KeyCode::Enter => vec![Act::Send(ClientMsg::Kill { pane: id })],
@@ -290,13 +293,12 @@ impl TermView {
                     }
                 }
                 if up {
-                    self.drag = None;
+                    (self.drag, self.held, self.selection) = (None, None, None);
                 }
                 acts
             }
             (MouseEventKind::Down(button), _) => {
-                self.selection = None;
-                self.drag = None;
+                (self.selection, self.drag, self.held) = (None, None, None);
                 if button == MouseButton::Left {
                     if let Some(border) = self.borders(world).into_iter().find(|b| b.rect.contains(e.column, e.row)) {
                         self.drag = Some(Drag::Border(border));
@@ -336,7 +338,8 @@ impl TermView {
             }
             (MouseEventKind::Moved, _) => {
                 let hit = panes.iter().find(|p| p.1.contains(e.column, e.row));
-                hit.and_then(|(id, r)| input(*id, local(r))).into_iter().collect()
+                // Not `Input`: brushing over a question does not answer it.
+                hit.and_then(|(id, r)| Some(Act::Send(ClientMsg::Report { pane: *id, data: encode_mouse(e, local(r).0, local(r).1, modes(*id))? }))).into_iter().collect()
             }
             _ => Vec::new(),
         }
@@ -348,6 +351,7 @@ impl TermView {
         let again = (x, y) == at && when.elapsed() < DOUBLE_CLICK && n < 3;
         let n = if again { n + 1 } else { 1 };
         self.clicks = (n, at.0, at.1, Instant::now());
+        self.held = world.screens.get(&pane).map(|s| (pane, s.clone()));
         let row = world.screens.get(&pane).and_then(|s| s.lines.get(at.1 as usize));
         let range = match (n, row) {
             (2, Some(row)) => word_at(row, at.0),
@@ -365,7 +369,8 @@ impl TermView {
 
     fn copy(&self, world: &World) -> Option<Act> {
         let s = self.selection?;
-        let text = s.text(world.screens.get(&s.pane)?);
+        let held = self.held.as_ref().filter(|h| h.0 == s.pane).map(|h| &h.1);
+        let text = s.text(held.or(world.screens.get(&s.pane))?);
         (!text.is_empty()).then_some(Act::Copy(text))
     }
 }
@@ -539,6 +544,36 @@ mod tests {
         v.draw(&w, &mut Buffer::new(81, 20));
         v.mouse(&mouse(Down(MouseButton::Left), 0, 1), &w);
         assert_eq!(v.mouse(&mouse(Up(MouseButton::Left), 5, 2), &w), [Act::Copy("left第二行".into())]);
+    }
+
+    #[test]
+    fn padding_is_not_copied() {
+        let mut w = world(81, 20);
+        let s = w.screens.get_mut(&1).unwrap();
+        // "日本" and a column too narrow for "語", which went to the next row.
+        let cell = |ch, attrs| Cell { ch, attrs, ..Cell::default() };
+        s.lines[0] = vec![cell('日', 0), cell('\0', 0), cell('本', 0), cell('\0', 0), cell(' ', attr::PAD | attr::WRAPPED)];
+        s.lines[1] = vec![cell('語', 0), cell('\0', 0)];
+        let mut v = TermView::new(10);
+        v.draw(&w, &mut Buffer::new(81, 20));
+        v.mouse(&mouse(Down(MouseButton::Left), 0, 1), &w);
+        assert_eq!(v.mouse(&mouse(Up(MouseButton::Left), 1, 2), &w), [Act::Copy("日本語".into())]);
+    }
+
+    #[test]
+    fn output_during_a_selection_does_not_change_it() {
+        let mut w = world(81, 20);
+        let mut v = TermView::new(10);
+        v.draw(&w, &mut Buffer::new(81, 20));
+        v.mouse(&mouse(Down(MouseButton::Left), 0, 1), &w);
+        v.mouse(&mouse(Drag(MouseButton::Left), 3, 1), &w);
+        w.apply(&fake_screen(1, 40, 19, &["something else entirely"]));
+        let mut b = Buffer::new(81, 20);
+        v.draw(&w, &mut b);
+        assert_eq!(b.get(0, 1).ch, 'l', "what is being selected holds still");
+        assert_eq!(v.mouse(&mouse(Up(MouseButton::Left), 3, 1), &w), [Act::Copy("left".into())]);
+        v.draw(&w, &mut b);
+        assert_eq!(b.get(0, 1).ch, 's', "and catches up afterwards");
     }
 
     #[test]

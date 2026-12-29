@@ -33,6 +33,8 @@ pub mod attr {
     pub const UNDERCURL: u16 = 1 << 7;
     /// Not a look: on the last cell of a row, the text goes on in the next row.
     pub const WRAPPED: u16 = 1 << 8;
+    /// Not a look either: an empty column left because a wide character did not fit.
+    pub const PAD: u16 = 1 << 9;
 }
 
 /// One terminal cell. The right half of a wide character is a cell with `ch == '\0'`.
@@ -177,7 +179,7 @@ pub struct Beat {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Event {
-    Spawned,
+    Spawned { name: String },
     ToolStart { name: String, detail: String },
     ToolFailed,
     SubagentStart { kind: String },
@@ -214,6 +216,8 @@ pub enum ClientMsg {
     /// tabs get either way, so new panes start out right.
     View { tab: Option<TabId>, cols: u16, rows: u16 },
     Input { pane: PaneId, data: Vec<u8> },
+    /// Like `Input`, but not something the human did on purpose: pointer motion, focus.
+    Report { pane: PaneId, data: Vec<u8> },
     /// Positive scrolls back into history.
     Scroll { pane: PaneId, lines: i32 },
     ScrollToBottom { pane: PaneId },
@@ -246,6 +250,10 @@ pub enum ServerMsg {
 /// Writes one length-prefixed message.
 pub fn write_msg<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {
     let body = postcard::to_stdvec(msg).map_err(io::Error::other)?;
+    if body.len() > MAX_FRAME {
+        // The other side would hang up over it.
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("message of {} bytes", body.len())));
+    }
     let mut frame = Vec::with_capacity(body.len() + 4);
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
     frame.extend_from_slice(&body);
@@ -303,6 +311,14 @@ mod tests {
     fn oversized_frame_is_rejected() {
         let mut r: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0, 0];
         assert_eq!(read_msg::<ClientMsg>(&mut r).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn nobody_sends_what_nobody_accepts() {
+        let mut buf = Vec::new();
+        let huge = ServerMsg::Error("x".repeat(MAX_FRAME + 1));
+        assert_eq!(write_msg(&mut buf, &huge).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(buf.is_empty(), "the stream stays usable");
     }
 
     #[test]

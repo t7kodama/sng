@@ -31,6 +31,18 @@ pub fn parse_key(s: &str) -> Option<(KeyCode, KeyModifiers)> {
     Some((code, m))
 }
 
+/// The Windows console reports AltGr as Ctrl+Alt. What it produces are signs and letters
+/// beyond a–z, which no real Ctrl+Alt shortcut does.
+pub fn resolve_altgr(mut e: KeyEvent) -> KeyEvent {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if let KeyCode::Char(c) = e.code {
+        if e.modifiers.contains(both) && !c.is_ascii_alphanumeric() && c != ' ' {
+            e.modifiers.remove(both);
+        }
+    }
+    e
+}
+
 /// The bytes a key press sends to an application in the given modes.
 pub fn encode_key(e: &KeyEvent, modes: u32) -> Vec<u8> {
     if e.kind == KeyEventKind::Release {
@@ -246,6 +258,18 @@ mod tests {
         assert_eq!(encode_mouse(&drag, 4, 9, sgr | mode::MOUSE_DRAG).unwrap(), b"\x1b[<34;5;10M");
         assert_eq!(encode_mouse(&ev(MouseEventKind::Moved), 4, 9, sgr | mode::MOUSE_MOTION).unwrap(), b"\x1b[<35;5;10M");
         assert_eq!(encode_mouse(&down, 4, 9, 0), None);
+    }
+
+    #[test]
+    fn altgr_types_characters() {
+        // Windows reports AltGr as Ctrl+Alt.
+        let both = M::CONTROL.union(M::ALT);
+        for c in ['@', '\\', '{', '€', 'ą', '~'] {
+            assert_eq!(resolve_altgr(KeyEvent::new(Char(c), both)), KeyEvent::new(Char(c), M::NONE), "{c}");
+        }
+        for (code, m) in [(Char('a'), both), (Char('2'), both), (Char('@'), M::CONTROL), (Up, both), (Char(' '), both)] {
+            assert_eq!(resolve_altgr(KeyEvent::new(code, m)), KeyEvent::new(code, m));
+        }
     }
 
     #[test]

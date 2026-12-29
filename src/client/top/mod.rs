@@ -507,7 +507,7 @@ mod tests {
                         t.update(0.1, &w, (cols, rows));
                         t.draw(&w, &mut Buffer::new(cols, rows));
                     }
-                    for e in [Event::Spawned, Event::Blocked, Event::Done, Event::Closed, Event::ToolStart { name: "Bash".into(), detail: "ls".into() }] {
+                    for e in [Event::Spawned { name: "x".into() }, Event::Blocked, Event::Done, Event::Closed, Event::ToolStart { name: "Bash".into(), detail: "ls".into() }] {
                         t.event(1, &e, &w);
                     }
                     t.update(0.5, &w, (cols, rows));

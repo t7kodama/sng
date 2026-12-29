@@ -191,7 +191,6 @@ fn starting_without_agents_offers_to_start_one() {
         t.keys("n");
         t.wait_text("Claude Code");
         t.keys("3"); // the shell
-        t.keys("\r");
         t.wait("a prompt", |l| l[0].contains("sh:") && l[1].contains(['$', '#']));
         t.keys("echo $((20+3))\r");
         t.wait_inside("23");
@@ -250,6 +249,138 @@ fn dark_ground_can_be_forced_for_light_terminals() {
     t.keys("1");
     t.wait_inside("inside alpha");
     assert!(matches!((t.cell(0, 1).fg, t.cell(0, 1).bg, t.cell(50, 20).bg), (Color::Rgb(..), Color::Rgb(12, 12, 16), Color::Rgb(12, 12, 16))));
+}
+
+/// Types letters at a human pace until something says stop.
+fn type_slowly(t: &Terminal, text: &str) {
+    for c in text.chars() {
+        t.keys(&c.to_string());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn typing_on_after_a_failure_neither_restarts_nor_closes() {
+    let s = quiet();
+    let marks = s.path().join("runs");
+    new_agent(&s, "alpha", &format!("echo run >> {}; echo inside; read x; exit 3", marks.display()));
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("alpha");
+    t.keys("1");
+    t.wait_inside("inside");
+    type_slowly(&t, "\rrun the tests\r");
+    t.wait_inside("exit 3");
+    assert_eq!(std::fs::read_to_string(&marks).unwrap().lines().count(), 1, "r did not restart it");
+    std::thread::sleep(Duration::from_millis(900));
+    t.keys("r");
+    t.wait("a restart, asked for calmly", |_| std::fs::read_to_string(&marks).unwrap().lines().count() == 2);
+}
+
+#[test]
+fn typing_on_after_an_exit_does_not_command_the_top_screen() {
+    let s = quiet();
+    let other = new_agent(&s, "other", "exec cat");
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("other");
+    t.keys("n");
+    t.wait_text("Shell");
+    t.keys("3");
+    t.wait("a prompt", |l| !l[0].contains("AGENTS") && l[1].contains(['$', '#']));
+    type_slowly(&t, "exit\rexplain why\r");
+    t.wait_text("AGENTS 1");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!t.screen().iter().any(|l| l.contains("end other?")), "x is not a command here: {:#?}", t.screen());
+    let mut c = s.client();
+    c.until("the other one lives", |c| c.pane(other).is_some());
+}
+
+#[test]
+fn typing_on_after_an_exit_does_not_reach_the_neighbor() {
+    let s = quiet();
+    new_agent(&s, "alpha", "echo inside alpha; exec cat");
+    let t = Terminal::open(&s, 101, 30);
+    t.wait_text("alpha");
+    t.keys("1");
+    t.wait_inside("inside alpha");
+    t.keys(&format!("{PREFIX}%"));
+    t.wait_text("Shell");
+    t.keys("3");
+    t.wait("the shell", |l| l.iter().any(|x| x.chars().skip(51).collect::<String>().starts_with(['$', '#'])));
+    type_slowly(&t, "exit\rrm precious\r");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!t.screen().iter().any(|l| l.contains("precious")), "{:#?}", t.screen());
+    std::thread::sleep(Duration::from_millis(700));
+    t.keys("for alpha");
+    t.wait_inside("for alpha");
+}
+
+#[test]
+fn keys_typed_while_an_agent_starts_are_its() {
+    let s = quiet();
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("AGENTS");
+    t.keys("n");
+    t.wait_text("Shell");
+    t.keys("3echo first$((1+1))\r");
+    t.wait_inside("first2");
+    t.keys(&format!("{PREFIX}%"));
+    t.wait_text("Shell");
+    t.keys("3echo second$((1+1))\r");
+    t.wait("the new half", |l| l.iter().any(|x| x.contains('│') && x.split('│').nth(1).unwrap().contains("second2")));
+}
+
+fn assert_restored(t: &Terminal) {
+    use sng::proto::mode;
+    let v = t.pane.emulator().view();
+    assert_eq!(v.modes & (mode::ALT_SCREEN | mode::MOUSE_ANY | mode::BRACKETED_PASTE | mode::KITTY_DISAMBIGUATE), 0);
+    assert!(v.cursor.visible);
+}
+
+#[test]
+fn a_crash_gives_the_terminal_back() {
+    let s = Server::with(&[("SNG_TEST_PANIC", "1")], QUIET);
+    let t = Terminal::open(&s, 100, 30);
+    assert_eq!(t.exit.recv_timeout(Duration::from_secs(4)), Ok(101));
+    assert_restored(&t);
+    assert!(t.screen().iter().any(|l| l.contains("injected")), "and says what happened: {:#?}", t.screen());
+}
+
+#[test]
+fn a_kill_gives_the_terminal_back() {
+    let s = quiet();
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("AGENTS");
+    unsafe { libc::kill(t.pane.pid().unwrap() as i32, libc::SIGTERM) };
+    t.exit.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_restored(&t);
+}
+
+#[test]
+fn only_the_pane_in_use_may_set_the_clipboard() {
+    let s = quiet();
+    let osc = |word: &str| format!("while read x; do printf '\\033]52;c;{word}\\007'; echo sent; done");
+    new_agent(&s, "alpha", &osc("YWxwaGE=")); // "alpha"
+    new_agent(&s, "beta", "(sleep 1.5; printf '\\033]52;c;YmV0YQ==\\007') & cat");
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("beta");
+    t.keys("1");
+    t.wait("alpha", |l| l[0].contains("alpha") && !l[0].contains("AGENTS"));
+    t.keys("\r");
+    t.wait_inside("sent");
+    std::thread::sleep(Duration::from_millis(1900));
+    assert_eq!(t.pane.emulator().take_signals().clipboard.as_deref(), Some("alpha"), "beta wrote later, unseen");
+}
+
+#[test]
+fn applications_learn_about_focus() {
+    let s = quiet();
+    new_agent(&s, "alpha", "stty raw -echo; printf '\\033[?1004hready'; cat -v");
+    let t = Terminal::open(&s, 100, 30);
+    t.wait_text("alpha");
+    t.keys("1");
+    t.wait_inside("ready^[[I");
+    t.keys("\x1b[O");
+    t.wait_inside("^[[O");
 }
 
 #[test]

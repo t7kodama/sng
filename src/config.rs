@@ -66,6 +66,8 @@ pub struct Config {
     /// Play the opening when `sng` starts.
     pub intro: bool,
     pub notify: Notify,
+    /// Let the pane in use set the clipboard (OSC 52).
+    pub clipboard: bool,
     /// Pass hooks to Claude Code sessions started here, for exact tool and subagent data.
     pub claude_hooks: bool,
     /// Command line of the default shell; empty means the system's.
@@ -86,6 +88,7 @@ impl Default for Config {
             lang: Lang::Auto,
             intro: true,
             notify: Notify::Desktop,
+            clipboard: true,
             claude_hooks: true,
             shell: Vec::new(),
             scrollback: 10_000,

@@ -53,7 +53,9 @@ pub fn inject(argv: &[String], settings: &Path) -> Vec<String> {
     let rest = argv.get(1..).unwrap_or_default();
     let own = rest.iter().any(|a| a == "--settings" || a.starts_with("--settings="));
     let subcommand = rest.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str()));
-    if argv.is_empty() || own || subcommand {
+    // Started as `node …/cli.js`, the option would go to node.
+    let direct = argv.first().is_some_and(|a| crate::server::procs::stem(a) == "claude");
+    if !direct || own || subcommand {
         return argv.to_vec();
     }
     let mut out = vec![argv[0].clone(), "--settings".into(), settings.to_string_lossy().into_owned()];
@@ -114,7 +116,7 @@ mod tests {
         let f = Path::new("/run/hooks.json");
         assert_eq!(inject(&argv("claude"), f), argv("claude --settings /run/hooks.json"));
         assert_eq!(inject(&argv("claude --resume x"), f), argv("claude --settings /run/hooks.json --resume x"));
-        for untouched in ["claude --settings mine.json", "claude --settings=mine.json", "claude mcp list", "claude update"] {
+        for untouched in ["claude --settings mine.json", "claude --settings=mine.json", "claude mcp list", "claude update", "node /x/@anthropic-ai/claude-code/cli.js"] {
             assert_eq!(inject(&argv(untouched), f), argv(untouched));
         }
     }

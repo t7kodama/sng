@@ -56,7 +56,7 @@ impl Hud {
 
     pub fn note(&mut self, who: &str, event: &Event) {
         let (what, color) = match event {
-            Event::Spawned => ("awakened".to_string(), theme::WHITE),
+            Event::Spawned { .. } => ("awakened".to_string(), theme::WHITE),
             Event::ToolStart { name, detail } if detail.is_empty() => (name.clone(), theme::CYAN),
             Event::ToolStart { name, detail } => (format!("{name} {detail}"), theme::CYAN),
             Event::ToolFailed => ("tool failed, adapting".into(), theme::AMBER),

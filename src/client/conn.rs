@@ -13,7 +13,10 @@ pub struct Conn {
 impl Conn {
     /// Connects to a running server.
     pub fn open(dir: &Path) -> Result<Conn> {
-        let stream = transport::connect(dir).context("no sng server is running")?;
+        if !transport::alive(dir) {
+            bail!("no sng server is running");
+        }
+        let stream = transport::connect(dir).context("the sng server does not answer")?;
         let mut c = Conn { stream };
         c.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         match c.request(ClientMsg::Hello { version: VERSION })? {
@@ -26,14 +29,13 @@ impl Conn {
 
     /// Connects, starting the server first if needed.
     pub fn open_or_start(dir: &Path) -> Result<Conn> {
-        if transport::connect(dir).is_ok() {
-            return Conn::open(dir);
-        }
         transport::create_private_dir(dir).with_context(|| format!("cannot use {}", dir.display()))?;
-        start_server(dir)?;
+        if !transport::alive(dir) {
+            start_server(dir)?;
+        }
         let start = Instant::now();
         loop {
-            if transport::connect(dir).is_ok() {
+            if transport::alive(dir) && transport::connect(dir).is_ok() {
                 return Conn::open(dir);
             }
             if start.elapsed() > Duration::from_secs(8) {

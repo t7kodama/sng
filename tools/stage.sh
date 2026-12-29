@@ -1,7 +1,9 @@
 #!/bin/sh
 # Development only. Starts a private server full of actors and films it.
 #   tools/stage.sh NAME AGENTS [capture options] -- SCRIPT...
-# Output goes to $OUT (default target/film). FX, CONFIG and MOODS can be set.
+# Output goes to $OUT (default target/film). FX and INTRO set the configuration; BLOCKED
+# and DONE list the actors (by number) that ask something or finish. With LATE=N the
+# actors appear one by one, N seconds after the film has started.
 set -eu
 cd "$(dirname "$0")/.."
 name=$1 count=$2
@@ -17,7 +19,7 @@ mkdir -p "$SNG_DIR/bin" "$OUT"
 printf 'fx = "%s"\nintro = %s\nshell = ["sh"]\n' "${FX:-high}" "${INTRO:-false}" > "$SNG_CONFIG"
 cp target/release/actor "$SNG_DIR/bin/claude"
 cp target/release/actor "$SNG_DIR/bin/codex"
-set -- "$@"
+cast() {
 i=0
 for place in api web infra billing search mobile ml-train docs auth gateway etl admin edge cms crm bi ops lab sdk cli; do
     [ $i -lt "$count" ] || break
@@ -28,8 +30,15 @@ for place in api web infra billing search mobile ml-train docs auth gateway etl 
     case " ${BLOCKED:-3} " in *" $i "*) mood=blocked ;; esac
     case " ${DONE:-6} " in *" $i "*) mood=done ;; esac
     ACT=$act SEED=$i MOOD=$mood "$SNG_BIN" new --cwd "$SNG_DIR/$place" -- "$SNG_DIR/bin/$act" >/dev/null
+    [ -z "${LATE:-}" ] || sleep 0.4
 done
-sleep "${WARM:-3}"
+}
+if [ -n "${LATE:-}" ]; then
+    (sleep "$LATE"; cast) &
+else
+    cast
+    sleep "${WARM:-3}"
+fi
 status=0
 COLORTERM=truecolor TERM=xterm-256color target/release/capture --out "$OUT" "$@" || status=$?
 "$SNG_BIN" stop

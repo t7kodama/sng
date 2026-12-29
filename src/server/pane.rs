@@ -6,10 +6,10 @@ use parking_lot::{Mutex, MutexGuard};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Launch {
@@ -30,12 +30,18 @@ pub enum Signal {
 
 pub struct Pane {
     emulator: Arc<Mutex<Emulator>>,
-    input: mpsc::Sender<Vec<u8>>,
+    /// Data, and whether it is an answer to a query rather than input.
+    input: mpsc::Sender<(Vec<u8>, bool)>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
 }
+
+/// Time between the hangup and the kill: agents save their session when they go.
+pub const GRACE: Duration = Duration::from_millis(2500);
+/// Answers to queries that an application does not read are dropped beyond this.
+const MAX_UNREAD: usize = 1 << 20;
 
 /// What an outer terminal, multiplexer or agent left in the environment. Children live in
 /// our terminal, so letting these through would lie to them.
@@ -80,11 +86,16 @@ impl Pane {
         let emulator = Arc::new(Mutex::new(Emulator::new(launch.cols, launch.rows, launch.scrollback)));
         let exited = Arc::new(AtomicBool::new(false));
         let on_signal = Arc::new(on_signal);
-        let (input, queue) = mpsc::channel::<Vec<u8>>();
+        let (input, queue) = mpsc::channel::<(Vec<u8>, bool)>();
+        let unread = Arc::new(AtomicUsize::new(0));
 
         let mut writer = pair.master.take_writer()?;
+        let written = unread.clone();
         thread::Builder::new().name("pty-write".into()).spawn(move || {
-            for data in queue {
+            for (data, reply) in queue {
+                if reply {
+                    written.fetch_sub(data.len(), Ordering::SeqCst);
+                }
                 if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
                     break;
                 }
@@ -109,8 +120,9 @@ impl Pane {
                                 e.feed(&buf[..n]);
                                 e.take_replies()
                             };
-                            if !replies.is_empty() {
-                                let _ = input.send(replies);
+                            if !replies.is_empty() && unread.load(Ordering::SeqCst) < MAX_UNREAD {
+                                unread.fetch_add(replies.len(), Ordering::SeqCst);
+                                let _ = input.send((replies, true));
                             }
                             on_signal(Signal::Output);
                         }
@@ -140,7 +152,7 @@ impl Pane {
     }
 
     pub fn write(&self, data: &[u8]) {
-        let _ = self.input.send(data.to_vec());
+        let _ = self.input.send((data.to_vec(), false));
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
@@ -156,28 +168,63 @@ impl Pane {
         self.pid
     }
 
-    /// Hangs up, and kills whatever ignores that.
+    /// Hangs up, and kills whatever ignores that a little later.
     pub fn kill(&self) {
+        let jobs = self.hang_up();
+        if !jobs.done() {
+            thread::spawn(move || jobs.finish());
+        }
+    }
+
+    /// Asks everything in the pane to end. The answer keeps track of who does.
+    pub fn hang_up(&self) -> Jobs {
+        let mut jobs = Jobs::default();
         if self.exited() {
-            return;
+            return jobs;
         }
         #[cfg(unix)]
         if let Some(pid) = self.pid {
-            // The child leads its own session and process group.
-            let mut groups = vec![pid as i32];
-            groups.extend(self.master.lock().process_group_leader().filter(|&g| g > 1 && g != pid as i32));
-            for g in &groups {
+            // The child leads its own session and process group; a shell runs its
+            // foreground job in another one.
+            jobs.groups.push(pid as i32);
+            jobs.groups.extend(self.master.lock().process_group_leader().filter(|&g| g > 1 && g != pid as i32));
+            for g in &jobs.groups {
                 unsafe { libc::kill(-g, libc::SIGHUP) };
             }
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(600));
-                for g in groups {
-                    unsafe { libc::kill(-g, libc::SIGKILL) };
-                }
-            });
-            return;
+            return jobs;
         }
         let _ = self.killer.lock().kill();
+        jobs.exited = Some(self.exited.clone());
+        jobs
+    }
+}
+
+/// What was running in a pane when it was hung up on.
+#[derive(Default)]
+pub struct Jobs {
+    groups: Vec<i32>,
+    exited: Option<Arc<AtomicBool>>,
+}
+
+impl Jobs {
+    pub fn done(&self) -> bool {
+        #[cfg(unix)]
+        if self.groups.iter().any(|g| unsafe { libc::kill(-g, 0) } == 0) {
+            return false;
+        }
+        self.exited.as_ref().is_none_or(|e| e.load(Ordering::SeqCst))
+    }
+
+    /// Waits for the end, and brings it about after `GRACE`.
+    pub fn finish(self) {
+        let start = Instant::now();
+        while !self.done() && start.elapsed() < GRACE {
+            thread::sleep(Duration::from_millis(15));
+        }
+        #[cfg(unix)]
+        for g in &self.groups {
+            unsafe { libc::kill(-g, libc::SIGKILL) };
+        }
     }
 }
 
@@ -190,8 +237,6 @@ impl Drop for Pane {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
     fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<i32>) {
         let (tx, rx) = mpsc::channel();
@@ -284,7 +329,6 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use std::time::Instant;
 
     fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<i32>) {
         let (tx, rx) = mpsc::channel();

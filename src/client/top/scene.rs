@@ -197,7 +197,10 @@ impl Scene {
     }
 
     pub fn event(&mut self, event: &Event, card: Option<Rect>, info: Option<&PaneInfo>, text: &[String]) {
-        let name = info.map_or("agent", |p| &p.name);
+        let name = match event {
+            Event::Spawned { name } => name,
+            _ => info.map_or("agent", |p| &p.name),
+        };
         self.hud.note(name, event);
         let Some(r) = card else { return };
         let (x, y) = ((r.x + r.w / 2) as f32, (r.y * 2 + r.h) as f32);

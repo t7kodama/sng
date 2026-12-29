@@ -20,7 +20,7 @@ use emulator::View;
 use pane::{Launch, Pane, Signal};
 use parking_lot::{Condvar, Mutex};
 use status::Tracker;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -34,6 +34,8 @@ const PREVIEW: Duration = Duration::from_millis(66);
 const BEAT: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(120);
 const SCAN: Duration = Duration::from_millis(1500);
+/// How much earlier than the screen a hook may report.
+const HINT_LEAD: Duration = Duration::from_millis(1500);
 /// Messages a client may fall behind before we start skipping screens for it.
 const QUEUE: usize = 64;
 
@@ -43,6 +45,7 @@ struct Shared {
     woken: Mutex<bool>,
     dir: PathBuf,
     config_file: PathBuf,
+    exe: PathBuf,
 }
 
 struct Core {
@@ -73,6 +76,9 @@ struct Slot {
     default_shell: bool,
     /// What hooks last said, for screens that say nothing.
     hinted: Option<Status>,
+    hinted_at: Instant,
+    /// Subagents known to be finished, in case their start is reported late.
+    gone: VecDeque<String>,
     view: Option<View>,
     /// For each row, the generation in which it last changed.
     row_changed: Vec<u64>,
@@ -96,16 +102,19 @@ struct Client {
 /// Runs the server in this process until it is told to stop.
 pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
     transport::create_private_dir(&dir)?;
-    // The lock lives as long as the process, however it ends.
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("server.lock"))?;
     let start = Instant::now();
-    while lock.try_lock().is_err() {
+    let lock = loop {
+        if let Some(lock) = transport::claim(&dir)? {
+            break lock;
+        }
         // Someone who holds the lock but no longer answers is on the way out.
         if transport::connect(&dir).is_ok() || start.elapsed() > Duration::from_secs(5) {
             bail!("a server is already running in {}", dir.display());
         }
         thread::sleep(Duration::from_millis(15));
-    }
+    };
+    // Now, because after an update of the program the running one has no path any more.
+    let exe = std::env::current_exe()?;
     let listener = transport::bind(&dir, transport::default_kind(&dir))?;
     let _ = std::env::set_current_dir(crate::paths::home());
 
@@ -115,6 +124,7 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
         woken: Mutex::new(false),
         dir,
         config_file,
+        exe,
     });
     {
         let shared = shared.clone();
@@ -138,13 +148,13 @@ fn shutdown(shared: &Shared) {
         }
         core.slots.values().map(|s| s.pane.clone()).collect()
     };
-    for p in &panes {
-        p.kill();
-    }
-    let start = Instant::now();
-    while panes.iter().any(|p| !p.exited()) && start.elapsed() < Duration::from_secs(2) {
-        thread::sleep(Duration::from_millis(10));
-    }
+    // Nobody will be there to finish them off later, so see it through now.
+    let jobs: Vec<_> = panes.iter().map(|p| p.hang_up()).collect();
+    thread::scope(|s| {
+        for j in jobs {
+            s.spawn(move || j.finish());
+        }
+    });
     transport::remove_endpoints(&shared.dir);
     thread::sleep(Duration::from_millis(50)); // let the goodbyes go out
 }
@@ -171,7 +181,7 @@ fn accept(shared: Arc<Shared>, listener: Listener) {
                 let id = next;
                 next += 1;
                 let _ = thread::Builder::new().name("client".into()).spawn(move || {
-                    let _ = serve(&shared, stream, id);
+                    let _ = stream.verify().and_then(|s| serve(&shared, s, id));
                     shared.core.lock().clients.retain(|c| c.id != id);
                 });
             }
@@ -201,8 +211,10 @@ fn serve(shared: &Arc<Shared>, mut stream: Stream, id: u64) -> std::io::Result<(
     let mut out = stream.try_clone()?;
     thread::Builder::new().name("client-write".into()).spawn(move || {
         for m in rx {
-            if write_msg(&mut out, &m).is_err() {
-                break;
+            match write_msg(&mut out, &m) {
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {} // too large; skipped
+                Err(_) => break,
+                Ok(()) => {}
             }
         }
         out.close();
@@ -253,11 +265,26 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
                     core.arrange(tab);
                 }
             }
-            let slot = core.slot(pane)?;
+            // The pane may have ended while this was on its way.
+            let Some(slot) = core.slots.get_mut(&pane) else { return Ok(None) };
+            if slot.hinted == Some(Status::Blocked) {
+                slot.hinted = None; // probably the answer
+            }
             slot.pane.emulator().scroll_to_bottom();
             slot.pane.write(&data);
         }
-        ClientMsg::Scroll { pane, lines } => core.slot(pane)?.pane.emulator().scroll(lines),
+        ClientMsg::Report { pane, data } => {
+            if let Some(slot) = core.slots.get(&pane) {
+                slot.pane.write(&data);
+            }
+            return Ok(None);
+        }
+        ClientMsg::Scroll { pane, lines } => {
+            if let Some(slot) = core.slots.get(&pane) {
+                slot.pane.emulator().scroll(lines);
+            }
+            return Ok(None);
+        }
         ClientMsg::ScrollToBottom { pane } => core.slot(pane)?.pane.emulator().scroll_to_bottom(),
         ClientMsg::Spawn(spec) => {
             let (pane, tab) = spawn(shared, core, spec)?;
@@ -271,11 +298,11 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
         }
         ClientMsg::Rename { pane, name } => {
             let slot = core.slot(pane)?;
-            slot.info.name = name;
+            slot.info.name = clean_name(&name);
             slot.auto_name = false;
         }
         ClientMsg::Focus { pane } => {
-            let tab = core.slot(pane)?.info.tab;
+            let Some(tab) = core.slots.get(&pane).map(|s| s.info.tab) else { return Ok(None) };
             if let Some(t) = core.tab(tab) {
                 t.focus = pane;
                 if t.zoom.is_some_and(|z| z != pane) {
@@ -329,7 +356,13 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
     let kind = procs::kind_of_command(&argv).unwrap_or(Kind::Other);
     let command = if kind == Kind::Claude && config.claude_hooks {
         let file = shared.dir.join("claude-hooks.json");
-        transport::write_private(&file, hooks::settings_json(&std::env::current_exe()?).as_bytes())?;
+        let settings = hooks::settings_json(&shared.exe);
+        // Another Claude may be reading it: replace it in one step, and only if needed.
+        if std::fs::read_to_string(&file).ok().as_ref() != Some(&settings) {
+            let next = shared.dir.join("claude-hooks.new");
+            transport::write_private(&next, settings.as_bytes())?;
+            std::fs::rename(&next, &file)?;
+        }
         hooks::inject(&argv, &file)
     } else {
         argv.clone()
@@ -361,7 +394,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
     };
     let now = Instant::now();
     let auto_name = spec.name.is_none();
-    let name = spec.name.unwrap_or_else(|| core.default_name(id, &kind, &argv, &cwd));
+    let name = spec.name.map(|n| clean_name(&n)).unwrap_or_else(|| core.default_name(id, &kind, &argv, &cwd));
     let status = if kind == Kind::Other { Status::Shell } else { Status::Idle };
     let info = PaneInfo {
         id,
@@ -390,6 +423,8 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         auto_name,
         default_shell,
         hinted: None,
+        hinted_at: now,
+        gone: VecDeque::new(),
         view: None,
         row_changed: Vec::new(),
         generation: 0,
@@ -399,8 +434,14 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
     core.slots.insert(id, slot);
     core.arrange(tab);
     core.version += 1;
-    core.broadcast(id, Event::Spawned);
+    let name = core.slots[&id].info.name.clone();
+    core.broadcast(id, Event::Spawned { name });
     Ok((id, tab))
+}
+
+/// Names end up in tables, titles and notifications.
+fn clean_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
 fn start(shared: &Arc<Shared>, launch: &Launch, id: PaneId, run: u32) -> Result<Arc<Pane>> {
@@ -568,6 +609,7 @@ impl Core {
             HookEvent::Stop | HookEvent::SessionEnd => Some(Status::Idle),
             HookEvent::SubagentStart { .. } | HookEvent::SubagentStop { .. } => slot.hinted,
         };
+        slot.hinted_at = Instant::now();
         let shown = match event {
             HookEvent::Prompt => Some(Event::Prompted),
             HookEvent::ToolStart { name, detail } => {
@@ -575,6 +617,7 @@ impl Core {
                 Some(Event::ToolStart { name, detail })
             }
             HookEvent::ToolEnd { ok } => (!ok).then_some(Event::ToolFailed),
+            HookEvent::SubagentStart { id, .. } if slot.gone.contains(&id) => None,
             HookEvent::SubagentStart { id, kind } => {
                 slot.info.subagents.retain(|s| s.id != id);
                 slot.info.subagents.push(Subagent { id, kind: kind.clone() });
@@ -582,6 +625,10 @@ impl Core {
             }
             HookEvent::SubagentStop { id } => {
                 slot.info.subagents.retain(|s| s.id != id);
+                slot.gone.push_back(id);
+                if slot.gone.len() > 64 {
+                    slot.gone.pop_front();
+                }
                 Some(Event::SubagentStop)
             }
             HookEvent::SessionEnd => {
@@ -700,7 +747,19 @@ impl Core {
             }
             if beat && slot.info.exit_code.is_none() && slot.info.kind != Kind::Other {
                 slot.judged_at = now;
-                let seen = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text()).or(slot.hinted);
+                let screen = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
+                let seen = match (screen, slot.hinted) {
+                    // Busy again, so the question is settled. The hook may have been faster
+                    // than the screen, though.
+                    (Some(Status::Working), Some(Status::Blocked)) if now.duration_since(slot.hinted_at) > HINT_LEAD => {
+                        slot.hinted = None;
+                        screen
+                    }
+                    (Some(Status::Working), _) => screen,
+                    // Claude itself says that it waits; it knows better than we can read.
+                    (_, Some(Status::Blocked)) => slot.hinted,
+                    _ => screen.or(slot.hinted),
+                };
                 drop(emu);
                 if slot.tracker.observe(seen, watched, now) {
                     self.version += 1;

@@ -35,7 +35,10 @@ pub enum Kind {
 #[cfg(unix)]
 const UNIX_FILE: &str = "server.sock";
 const TCP_FILE: &str = "server.addr";
+const LOCK_FILE: &str = "server.lock";
 const TOKEN_LEN: usize = 64;
+/// Time a connection has to present its token.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Socket paths are limited to about 104 bytes on macOS and 108 on Linux.
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
@@ -119,22 +122,49 @@ pub fn write_private(file: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 impl Listener {
-    /// The next connection that proves it belongs to this user.
-    pub fn accept(&self) -> io::Result<Stream> {
-        loop {
-            match &self.inner {
-                #[cfg(unix)]
-                Inner::Unix(l) => return l.accept().map(|(s, _)| Stream::Unix(s)),
-                Inner::Tcp(l, token) => {
-                    let (mut s, _) = l.accept()?;
-                    if authenticate(&mut s, token).is_ok() {
-                        return Ok(Stream::Tcp(s));
-                    }
-                    let _ = s.shutdown(Shutdown::Both);
-                }
-            }
+    /// The next connection, not yet checked.
+    pub fn accept(&self) -> io::Result<Incoming> {
+        match &self.inner {
+            #[cfg(unix)]
+            Inner::Unix(l) => l.accept().map(|(s, _)| Incoming { stream: Stream::Unix(s), token: String::new() }),
+            Inner::Tcp(l, token) => l.accept().map(|(s, _)| Incoming { stream: Stream::Tcp(s), token: token.clone() }),
         }
     }
+}
+
+/// A connection that has yet to prove that it belongs to this user.
+pub struct Incoming {
+    stream: Stream,
+    token: String,
+}
+
+impl Incoming {
+    /// May take a moment; do not hold up other connections with it.
+    pub fn verify(mut self) -> io::Result<Stream> {
+        // The directory of a Unix socket has already kept everyone else out.
+        #[allow(irrefutable_let_patterns)]
+        if let Stream::Tcp(s) = &mut self.stream {
+            if let Err(e) = authenticate(s, &self.token) {
+                self.stream.close();
+                return Err(e);
+            }
+        }
+        Ok(self.stream)
+    }
+}
+
+/// Whether a server owns `dir`.
+///
+/// A running server holds this lock whatever happens to it, and only then. An address
+/// that answers proves nothing: after a crash the port may belong to another program.
+pub fn alive(dir: &Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(dir.join(LOCK_FILE)).is_ok_and(|f| f.try_lock().is_err())
+}
+
+/// Becomes the server of `dir`; the file has to be kept for as long as that lasts.
+pub fn claim(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
+    Ok(f.try_lock().is_ok().then_some(f))
 }
 
 impl Drop for Listener {
@@ -145,9 +175,17 @@ impl Drop for Listener {
 
 fn authenticate(s: &mut TcpStream, token: &str) -> io::Result<()> {
     s.set_nodelay(true)?;
-    s.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let start = std::time::Instant::now();
     let mut got = [0u8; TOKEN_LEN];
-    s.read_exact(&mut got)?;
+    let mut n = 0;
+    while n < TOKEN_LEN {
+        let left = PATIENCE.checked_sub(start.elapsed()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
+        s.set_read_timeout(Some(left))?;
+        match s.read(&mut got[n..])? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            k => n += k,
+        }
+    }
     s.set_read_timeout(None)?;
     let diff = got.iter().zip(token.as_bytes()).fold(0, |d, (a, b)| d | (a ^ b));
     if diff == 0 {
@@ -215,7 +253,7 @@ mod tests {
 
     fn echo_once(l: Listener) -> thread::JoinHandle<Listener> {
         thread::spawn(move || {
-            let mut s = l.accept().unwrap();
+            let mut s = l.accept().unwrap().verify().unwrap();
             let mut b = [0u8; 5];
             s.read_exact(&mut b).unwrap();
             s.write_all(&b).unwrap();
@@ -258,13 +296,34 @@ mod tests {
         let mut intruder = connect(dir.path()).unwrap();
         std::fs::write(&file, &text).unwrap();
         let mut friend = connect(dir.path()).unwrap();
-        // accept() skips the intruder and hands us the friend.
-        let mut s = l.accept().unwrap();
+        assert!(l.accept().unwrap().verify().is_err());
+        let mut s = l.accept().unwrap().verify().unwrap();
         s.write_all(b"hi").unwrap();
         let mut b = [0u8; 2];
         friend.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"hi");
         assert_eq!(intruder.read(&mut b).unwrap_or(0), 0, "the intruder is hung up on");
+    }
+
+    #[test]
+    fn a_silent_connection_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = bind(dir.path(), Kind::Tcp).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(TCP_FILE)).unwrap();
+        let mut slow = TcpStream::connect(text.split_once(' ').unwrap().0).unwrap();
+        let t = thread::spawn(move || {
+            // One byte at a time must not reset the clock.
+            for _ in 0..40 {
+                if slow.write_all(b"0").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let start = std::time::Instant::now();
+        assert!(l.accept().unwrap().verify().is_err());
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        t.join().unwrap();
     }
 
     #[cfg(unix)]

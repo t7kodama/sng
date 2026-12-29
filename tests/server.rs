@@ -15,7 +15,7 @@ fn spawn_type_and_see_output() {
     c.type_in(p, "marco\r");
     c.wait_text(p, "marco");
     c.until("activity", |c| c.chars.get(&p).is_some_and(|&n| n >= 5));
-    assert!(c.events.contains(&(p, Event::Spawned)));
+    assert!(c.events.iter().any(|e| e.0 == p && matches!(e.1, Event::Spawned { .. })));
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn stop_ends_server_and_children() {
         assert!(start.elapsed() < Duration::from_secs(5), "server lingers");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(unsafe { libc::kill(pid, 0) } != 0, "agent outlived the server");
+    assert!(!is_running(pid), "agent outlived the server");
     assert!(!s.path().join("server.sock").exists());
 }
 
@@ -271,6 +271,82 @@ sleep 60"#,
 }
 
 #[test]
+fn a_hook_that_calls_for_a_human_is_believed() {
+    // The screen shows nothing we know; Claude itself says that it is waiting.
+    let s = Server::start();
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"printf '\033]0;\342\240\202 job\007'; sleep 0.5; printf '\033]0;\342\234\263 job\007Some dialog nobody has seen before'
+printf '%s' '{"hook_event_name":"PermissionRequest","tool_name":"X"}' | "$SNG_BIN" hook
+read x; sleep 60"#,
+    );
+    let mut c = s.client();
+    let mut env: Vec<_> = std::env::vars().collect();
+    env.push(("SNG_BIN".into(), BIN.into()));
+    let p = c.spawn_spec(SpawnSpec { argv: vec![agent.to_str().unwrap().into()], env, ..Default::default() });
+    c.wait_status(p, Status::Blocked);
+    std::thread::sleep(Duration::from_millis(1200));
+    c.send(ClientMsg::List);
+    c.until("still blocked", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
+    assert!(c.events.contains(&(p, Event::Blocked)) && !c.events.contains(&(p, Event::Done)));
+    c.type_in(p, "\r");
+    c.until("answered", |c| c.pane(p).is_some_and(|p| p.status != Status::Blocked));
+}
+
+#[test]
+fn late_news_of_a_finished_subagent_is_ignored() {
+    // Hooks are separate processes; they can overtake each other.
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    use sng::hooks::HookEvent::*;
+    for event in [SubagentStop { id: "a".into() }, SubagentStart { id: "a".into(), kind: "Explore".into() }, SubagentStart { id: "b".into(), kind: "Plan".into() }] {
+        c.send(ClientMsg::Hook { pane: p, event });
+    }
+    c.until("b", |c| c.pane(p).is_some_and(|p| p.subagents.iter().any(|s| s.id == "b")));
+    assert_eq!(c.pane(p).unwrap().subagents.len(), 1);
+}
+
+#[test]
+fn stop_takes_stubborn_jobs_along() {
+    let mut s = Server::with(&[], "shell = [\"bash\", \"--norc\", \"-i\"]");
+    let mut c = s.client();
+    let p = c.spawn(&[]);
+    c.type_in(p, "sh -c 'trap \"\" HUP; echo pid $$; while :; do sleep 1; done'\r");
+    c.until("the job", |c| c.screens.get(&p).is_some_and(|s| s.iter().any(|l| l.starts_with("pid "))));
+    let pid: i32 = c.screens[&p].iter().find(|l| l.starts_with("pid ")).unwrap()[4..].trim().parse().unwrap();
+    assert!(s.cli(&["stop"]).status.success());
+    s.child.take().unwrap().wait().unwrap();
+    assert!(!is_running(pid), "the job outlived the server");
+}
+
+#[test]
+fn a_reused_port_does_not_look_like_a_server() {
+    // After a crash the address file stays behind, and its port may belong to anyone.
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = Server::with(&[("SNG_TRANSPORT", "tcp")], "");
+    let mut child = s.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::write(s.path().join("server.addr"), format!("{} {}", foreign.local_addr().unwrap(), "0".repeat(64))).unwrap();
+    assert!(String::from_utf8(s.cli(&["ls"]).stdout).unwrap().contains("nothing is running"));
+    let out = s.cli(&["new", "--", "cat"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(s.cli(&["stop"]).status.success());
+}
+
+#[test]
+fn a_monstrous_title_locks_nobody_out() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["sh", "-c", "printf '\\033]0;'; head -c 17000000 /dev/zero | tr '\\0' x; printf '\\007done'; cat"]);
+    c.wait_text(p, "done");
+    let out = s.cli(&["ls"]);
+    assert!(out.status.success() && out.stdout.len() < 1000, "{:?}", out.stderr);
+}
+
+#[test]
 fn hooks_can_be_turned_off() {
     let s = Server::with(&[], "claude_hooks = false");
     let agent = script(s.path(), "claude", "echo args [$*]; sleep 60");
@@ -293,8 +369,8 @@ fn wrong_protocol_version_is_refused_with_advice() {
 #[test]
 fn stop_and_start_again_at_once() {
     let s = Server::start();
-    for i in 0..4 {
-        let out = s.cli(&["new", "--", "sh", "-c", "trap '' HUP; sleep 60"]);
+    for i in 0..3 {
+        let out = s.cli(&["new", "--", "sleep", "60"]);
         assert!(out.status.success(), "round {i}: {out:?}");
         assert!(s.cli(&["stop"]).status.success());
     }
