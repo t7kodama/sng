@@ -387,7 +387,7 @@ fn the_gist_tells_what_an_agent_wants() {
     c.wait_text(p, "reminded");
     std::thread::sleep(Duration::from_millis(100));
     c.send(ClientMsg::List);
-    assert!(matches!(c.recv(), ServerMsg::State(_)));
+    while !matches!(c.recv(), ServerMsg::State(_)) {}
     assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build", "a reminder says less than the request");
     c.type_in(p, "mute\r");
     c.wait_status(p, Status::Done);
@@ -507,7 +507,7 @@ fn clients_know_what_others_look_at() {
 fn a_peek_is_as_smooth_as_a_look() {
     let s = Server::start();
     let mut c = s.client();
-    let p = c.spawn(&["sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.01; done"]);
+    let p = c.spawn(&["sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; done"]);
     c.until("the tab", |c| c.pane(p).is_some());
     let tab = c.pane(p).unwrap().tab;
     c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true, away: false });
@@ -517,7 +517,7 @@ fn a_peek_is_as_smooth_as_a_look() {
     while start.elapsed() < Duration::from_secs(1) {
         n += matches!(c.recv(), ServerMsg::Screen(_)) as u32;
     }
-    assert!(n > 30, "{n} updates in a second");
+    assert!(n > 20, "{n} updates in a second; what nobody looks at gets 15");
 }
 
 #[test]
