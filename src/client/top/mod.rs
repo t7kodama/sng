@@ -18,12 +18,15 @@ use crate::gfx::pixels::{blend, tone};
 use crate::layout::{Rect, Toward};
 use crate::proto::*;
 use scene::Scene;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Something on the top screen that reacts to a click.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Hit {
     Pane(PaneId),
+    Flow,
+    Find,
+    Instruct,
     New,
     NextBlocked,
     End,
@@ -39,7 +42,21 @@ const FOOTER: u16 = 1;
 /// How long a card takes to unfold.
 const UNFOLD: f32 = 0.45;
 
+/// What the human is up to with many agents.
+#[derive(Default)]
+pub struct Ops {
+    /// Who waits, in the order they will be shown.
+    pub queue: Vec<PaneId>,
+    /// Chosen for a common instruction.
+    pub marks: HashSet<PaneId>,
+    /// FLOW is on and will open the next one by itself.
+    pub flow: bool,
+    /// The first digit of a number, while the second may still come.
+    pub digits: Option<usize>,
+}
+
 pub struct Top {
+    pub ops: Ops,
     fx: Fx,
     selected: Option<PaneId>,
     page: usize,
@@ -76,7 +93,7 @@ fn floats(r: Rect) -> [f32; 4] {
 impl Top {
     pub fn new(fx: Fx) -> Top {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Top { fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
+        Top { ops: Ops::default(), fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
     }
 
     pub fn fx(&self) -> Fx {
@@ -240,11 +257,11 @@ impl Top {
         if self.alive() {
             let now = self.positions();
             self.scene.draw(self.fx, world, &now, b);
-            self.instruments(world, b);
         }
         for i in 0..self.cards.len() {
             self.draw_card(i, world, b);
         }
+        self.instruments(world, b);
         if world.state.panes.is_empty() {
             let s = tr(" no agents yet — press n to wake the first one ", " まだ誰もいません — n で最初のエージェントを起動 ");
             let y = if self.alive() { b.h as i32 * 4 / 5 } else { b.h as i32 / 2 };
@@ -293,6 +310,7 @@ impl Top {
             screen: world.screens.get(&id),
             activity: world.activity.get(&id),
             selected: self.selected(world) == Some(id),
+            marked: self.ops.marks.contains(&id),
             pulse: if !alive { 1.0 } else if blocked { 0.5 + 0.5 * (self.time * 5.5).sin() } else { flash },
             comet: (alive && busy).then_some(self.time * 0.30 + id as f32 * 0.137),
         };
@@ -320,11 +338,10 @@ impl Top {
 
     /// The gauges in the free space above and below the core.
     fn instruments(&mut self, world: &World, b: &mut Buffer) {
-        let Some(hole) = &self.scene.hole else { return };
         if self.scene.intro.is_some() {
             return;
         }
-        let (cx, cy, shadow) = (hole.cx, hole.cy, hole.shadow());
+        let (cx, cy, shadow) = hole::Hole::geometry(b.w as usize, b.h as usize * 2);
         let screen = b.w;
         let free = |y0: u16, y1: u16| {
             let mut span = (1, screen.saturating_sub(1));
@@ -346,7 +363,7 @@ impl Top {
         let top_rows = ((cy - shadow * 2.0) / 2.0) as i32 - HEADER as i32;
         let text = format!("{:.1}%", self.scene.hud.index);
         let (x, w) = centered(free(HEADER, HEADER + 6), 44);
-        if top_rows >= 5 && w as usize >= font::width(&text) + 2 {
+        if self.alive() && top_rows >= 5 && w as usize >= font::width(&text) + 2 {
             let label = "SINGULARITY INDEX";
             b.text_over(x as i32 + (w as i32 - label.len() as i32) / 2, HEADER as i32, label, rgb(theme::SLATE), 0);
             let gx = cx as i32 - font::width(&text) as i32 / 2;
@@ -357,6 +374,28 @@ impl Top {
         let y1 = b.h.saturating_sub(FOOTER + 1);
         let rows = y1.saturating_sub(y0);
         let (x, w) = centered(free(y0, y1), 64);
+        if !self.ops.queue.is_empty() || self.ops.flow {
+            // Who waits matters more than who did what. Above the skyline if there is
+            // room for both; and if the middle is taken, below everyone.
+            let r = if rows >= 4 && w >= 40 {
+                let (x, w) = centered(free(y0, y1), 96);
+                let bars = if self.alive() && rows >= 12 { 4 } else { 0 };
+                if bars > 0 {
+                    self.scene.hud.draw_total(b, Rect { x: x + w / 6, y: y1 - 3, w: w * 2 / 3, h: 3 });
+                }
+                Rect { x, y: y0, w, h: rows - bars }
+            } else {
+                let h = layout::QUEUE_ROWS.min(b.h.saturating_sub(HEADER + FOOTER));
+                Rect { x: 1, y: y1 + 1 - h, w: b.w.saturating_sub(2), h }
+            };
+            if !self.cards.iter().any(|c| c.2.y + c.2.h > r.y && c.2.y < r.y + r.h && c.2.x + c.2.w > r.x && c.2.x < r.x + r.w) {
+                self.waiting(world, b, r);
+            }
+            return;
+        }
+        if !self.alive() {
+            return;
+        }
         if rows >= 3 && w >= 24 && !world.state.panes.is_empty() {
             let bars = if rows >= 8 { 3 } else { rows.saturating_sub(3).min(2) };
             let log = (rows - bars - (bars > 0) as u16).min(8);
@@ -364,6 +403,44 @@ impl Top {
             self.scene.hud.draw_total(b, Rect { x, y: y1 - bars, w, h: bars });
             let mut rng = self.scene.rng.clone();
             self.scene.hud.draw_log(b, Rect { x, y: y1 - bars - (bars > 0) as u16 - log, w, h: log }, &mut rng, calm);
+        }
+    }
+
+    /// The queue: who waits, for how long, and what for.
+    fn waiting(&mut self, world: &World, b: &mut Buffer, r: Rect) {
+        let n = self.ops.queue.len();
+        let title = match (n, self.ops.flow) {
+            (0, _) => tr("everyone is at work — FLOW opens the next one who waits", "全員稼働中 — 返事待ちが出たら自動で開きます").to_string(),
+            (_, true) => format!("WAITING {n}  ▸ FLOW"),
+            _ => format!("WAITING {n}"),
+        };
+        let age = world.at.elapsed().as_millis() as u64;
+        let color = if n == 0 { theme::GREEN } else { theme::WHITE };
+        let x = r.x as i32;
+        b.text_over(x, r.y as i32, &crate::gfx::buffer::fit(&title, r.w as usize), rgb(color), attr::BOLD);
+        let order = world.order();
+        let room = r.h.saturating_sub(1) as usize;
+        // The last row says how many more there are, if there are more.
+        let shown = if n > room { room.saturating_sub(1) } else { n };
+        for (i, id) in self.ops.queue.iter().take(shown).enumerate() {
+            let Some(p) = world.pane(*id) else { continue };
+            let y = (r.y + 1) as i32 + i as i32;
+            let c = theme::status_color(p.status);
+            let number = order.iter().position(|o| o == id).map_or(0, |i| i + 1);
+            let head = format!("{} {number:>2} ", theme::status_sign(p.status));
+            let time = format!(" {:>3} ", crate::cli::duration(p.since_ms + age));
+            let who = (r.w as usize / 4).clamp(8, 26);
+            let mut at = x + b.text_over(x, y, &head, rgb(c), attr::BOLD);
+            b.text_over(at, y, &cards::short_name(&p.name, who), rgb(theme::WHITE), attr::BOLD);
+            at += who as i32;
+            at += b.text_over(at, y, &time, rgb(mix(c, theme::WHITE, 0.3)), 0);
+            let left = (x + r.w as i32 - at).max(0) as usize;
+            let gist = cards::gist(p, world.screens.get(id));
+            b.text_over(at, y, &crate::gfx::buffer::fit(&gist, left), rgb(mix(c, theme::WHITE, 0.62)), 0);
+            self.zones.push((Rect { x: r.x, y: y as u16, w: r.w, h: 1 }, Hit::Pane(*id)));
+        }
+        if n > shown && room > 0 {
+            b.text_over(x, (r.y + r.h) as i32 - 1, &format!("+{}", n - shown), rgb(theme::SLATE), 0);
         }
     }
 
@@ -390,8 +467,26 @@ impl Top {
             (format!("AGENTS {}", world.state.panes.len()), theme::WHITE),
             (format!("ACTIVE {}", world.count(Status::Working)), theme::CYAN),
             (format!("BLOCKED {blocked}"), if blocked > 0 { theme::RED } else { theme::SLATE }),
-            (format!("{} ch/s", thousands(world.total_rate() as u64)), theme::WHITE),
         ];
+        let mut facts = facts.to_vec();
+        let done = world.count(Status::Done);
+        if done > 0 {
+            facts.push((format!("DONE {done}"), theme::GREEN));
+        }
+        let age = world.at.elapsed().as_millis() as u64;
+        if let Some(ms) = self.ops.queue.iter().filter_map(|p| world.pane(*p)).map(|p| p.since_ms + age).max() {
+            // Waiting agents cost the most after a while; say so more and more loudly.
+            let heat = (ms as f32 / 180_000.0).min(1.0);
+            facts.push((format!("OLDEST {}", crate::cli::duration(ms)), mix(theme::AMBER, theme::RED, heat)));
+        }
+        let agents = world.state.panes.iter().filter(|p| p.kind != Kind::Other).count();
+        if agents > 0 {
+            facts.push((format!("LOAD {}%", world.count(Status::Working) * 100 / agents), theme::CYAN));
+        }
+        facts.push((format!("{} ch/s", thousands(world.total_rate() as u64)), theme::WHITE));
+        if self.ops.flow {
+            facts.insert(0, ("▸ FLOW".into(), theme::GREEN));
+        }
         for (s, c) in facts {
             if x as usize + width(&s) > b.w as usize {
                 break;
@@ -405,7 +500,18 @@ impl Top {
 
     fn footer(&mut self, world: &World, b: &mut Buffer) {
         let Some(y) = b.h.checked_sub(1) else { return };
-        let mut items = vec![(tr("n new", "n 新規").to_string(), Hit::New)];
+        let mut items = vec![];
+        if !world.state.panes.is_empty() {
+            items.push((format!("space {}", if self.ops.flow { tr("stop FLOW", "FLOW を止める") } else { "FLOW" }), Hit::Flow));
+            items.push((tr("/ find", "/ 検索").to_string(), Hit::Find));
+        }
+        if !self.ops.marks.is_empty() {
+            items.push((format!("i {}", tr("instruct {}", "{} 体に指示").replace("{}", &self.ops.marks.len().to_string())), Hit::Instruct));
+        }
+        if let Some(d) = self.ops.digits {
+            items.insert(0, (format!("{d}_ …"), Hit::Help));
+        }
+        items.push((tr("n new", "n 新規").to_string(), Hit::New));
         if self.pages > 1 {
             items.push((format!("tab {} {}/{}", tr("page", "ページ"), self.page + 1, self.pages), Hit::NextPage));
         }

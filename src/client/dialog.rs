@@ -14,13 +14,83 @@ pub enum Outcome {
     Stay,
     Close,
     Do(ClientMsg),
+    Open(PaneId),
 }
 
 pub enum Dialog {
     Launch(Launcher),
     Confirm { text: String, act: ClientMsg },
     Rename { pane: PaneId, name: Field },
-    Help { prefix: String },
+    Help { prefix: String, next: String },
+    Find(Finder),
+    Instruct { panes: Vec<PaneId>, text: Field },
+}
+
+/// Finds an agent by anything known about it.
+pub struct Finder {
+    rows: Vec<Candidate>,
+    query: Field,
+    at: usize,
+    zones: Vec<(Rect, PaneId)>,
+}
+
+pub struct Candidate {
+    pub pane: PaneId,
+    pub sign: char,
+    pub color: theme::Rgb,
+    pub name: String,
+    pub about: String,
+}
+
+impl Finder {
+    fn found(&self) -> Vec<&Candidate> {
+        let query = self.query.value().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let fits = |c: &&Candidate| {
+            let all = format!("{} {}", c.name, c.about).to_lowercase();
+            words.iter().all(|w| all.contains(w))
+        };
+        self.rows.iter().filter(fits).collect()
+    }
+
+    fn key(&mut self, e: &KeyEvent) -> Outcome {
+        let n = self.found().len().max(1);
+        let ctrl = e.modifiers.contains(KeyModifiers::CONTROL);
+        match e.code {
+            KeyCode::Enter => return self.found().get(self.at).map_or(Outcome::Stay, |c| Outcome::Open(c.pane)),
+            KeyCode::Up => self.at = (self.at + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => self.at = (self.at + 1) % n,
+            KeyCode::Char('p') if ctrl => self.at = (self.at + n - 1) % n,
+            KeyCode::Char('n') if ctrl => self.at = (self.at + 1) % n,
+            _ => {
+                self.query.key(e);
+                self.at = 0;
+            }
+        }
+        Outcome::Stay
+    }
+
+    fn draw(&mut self, b: &mut Buffer, plain: Style) -> Option<Cursor> {
+        let h = (self.rows.len() as u16 + 6).min(b.h.saturating_sub(2)).max(6);
+        let r = panel(b, 100.min(b.w.saturating_sub(4)), h, tr("FIND", "検索"), theme::CYAN);
+        let (x, w) = (r.x as i32 + 3, r.w.saturating_sub(6) as usize);
+        let cx = self.query.draw(b, x, r.y as i32 + 2, w, FIELD);
+        let room = r.h.saturating_sub(5) as usize;
+        let first = self.at.saturating_sub(room.saturating_sub(1));
+        let mut zones = Vec::new();
+        for (i, c) in self.found().into_iter().enumerate().skip(first).take(room) {
+            let y = r.y as i32 + 4 + (i - first) as i32;
+            let on = i == self.at;
+            let ground = if on { Color::Rgb(34, 50, 84) } else { PANEL };
+            b.text(x, y, &" ".repeat(w), Style { bg: ground, ..plain });
+            let used = b.text(x, y, &fit(&format!(" {} {} ", c.sign, c.name), w), Style { fg: rgb(if on { theme::WHITE } else { c.color }), bg: ground, attrs: attr::BOLD });
+            let at = (used as usize).max(28.min(w / 2));
+            b.text(x + at as i32, y, &fit(&c.about, w.saturating_sub(at)), Style { fg: rgb(theme::SLATE), bg: ground, attrs: 0 });
+            zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, c.pane));
+        }
+        self.zones = zones;
+        cursor(b, cx, r.y as i32 + 2)
+    }
 }
 
 /// A line of text being edited.
@@ -49,21 +119,22 @@ struct Preset {
 
 /// Key, what it does in English, and in Japanese. `{p}` is the prefix.
 const KEYS: &[(&str, &str, &str)] = &[
-    ("", "ANYWHERE — press {p}, then", "どこでも — {p} に続けて"),
-    ("space", "top screen", "トップ画面へ"),
-    ("1-9  n p", "go to an agent / next / previous", "番号のエージェントへ / 次 / 前"),
-    ("b", "whoever has been waiting longest", "いちばん長く返事を待っているエージェントへ"),
-    ("c", "start an agent", "エージェントを起動"),
-    ("% \"", "split: side by side / stacked", "画面分割: 左右 / 上下"),
-    ("arrows  o", "move between split panes", "分割したペインの間を移動"),
-    ("z", "zoom a split pane", "ペインを一時的に全画面へ"),
-    ("x  r", "end / rename", "終了 / 名前を変更"),
-    ("pgup", "scroll back (or shift+pgup, or the wheel)", "さかのぼる（shift+pgup、ホイールでも可）"),
-    ("d", "leave; agents keep running", "離れる（エージェントは動き続ける）"),
-    ("{p}", "send {p} itself", "{p} そのものを送る"),
+    ("", "FLOW — everyone who waits, one after another", "FLOW — 返事待ちを次々に捌く"),
+    ("space", "start from the top screen; answer, and it goes on", "トップ画面で開始。答えると自動で次へ"),
+    ("{n}", "next; finished ones are settled, questions go last", "次へ（完了は片付き、質問は最後に回る）"),
+    ("{p} u l f", "one back / keep for later / FLOW on or off", "1 つ戻る / 後回し / FLOW の入切"),
     ("", "TOP SCREEN — directly", "トップ画面 — そのまま押す"),
-    ("arrows enter", "choose and open, or click a card", "選んで開く（カードのクリックでも可）"),
-    ("n x r b f q", "new, end, rename, blocked, effects, leave", "新規、終了、名前、返事待ち、演出、離れる"),
+    ("1-99  enter", "open an agent, or click a card", "開く（カードのクリックでも可）"),
+    ("/  b", "find / whoever has been waiting longest", "検索 / いちばん長く待っている相手へ"),
+    ("m a i", "mark one, mark all who are free, instruct them", "印、手の空いた全員に印、まとめて指示"),
+    ("n x r f q", "new, end, rename, effects, leave", "新規、終了、名前、演出、離れる"),
+    ("", "IN A TERMINAL — press {p}, then", "端末の中 — {p} に続けて"),
+    ("space", "top screen", "トップ画面へ"),
+    ("1-99 n p b /", "go to an agent, next, previous, longest, find", "番号、次、前、待ち最長、検索"),
+    ("c x r d", "new, end, rename, leave", "新規、終了、名前を変更、離れる"),
+    ("% \" z o", "split side by side / stacked, zoom, other pane", "左右 / 上下に分割、全画面、隣のペイン"),
+    ("pgup", "scroll back (or shift+pgup, or the wheel)", "さかのぼる（shift+pgup、ホイールでも可）"),
+    ("{p}", "send {p} itself", "{p} そのものを送る"),
     ("", "MOUSE", "マウス"),
     ("drag", "select and copy; with shift if the app wants it", "選択してコピー（アプリがマウスを使うなら shift も）"),
 ];
@@ -186,19 +257,41 @@ impl Dialog {
                 }
             }
             Dialog::Launch(l) => l.key(e),
+            Dialog::Find(f) => f.key(e),
+            Dialog::Instruct { panes, text } => {
+                if e.code != KeyCode::Enter {
+                    text.key(e);
+                    return Outcome::Stay;
+                }
+                match text.value().trim() {
+                    "" => Outcome::Close,
+                    s => Outcome::Do(ClientMsg::Prompt { panes: panes.clone(), text: s.to_string() }),
+                }
+            }
         }
+    }
+
+    /// `rows` in the order to show them.
+    pub fn find(rows: Vec<Candidate>) -> Dialog {
+        Dialog::Find(Finder { rows, query: Field::default(), at: 0, zones: Vec::new() })
+    }
+
+    pub fn instruct(panes: Vec<PaneId>) -> Dialog {
+        Dialog::Instruct { panes, text: Field::default() }
     }
 
     pub fn paste(&mut self, text: &str) {
         let field = match self {
             Dialog::Rename { name, .. } => name,
+            Dialog::Instruct { text, .. } => text,
+            Dialog::Find(f) => &mut f.query,
             Dialog::Launch(l) => match l.field() {
                 Some(f) => f,
                 None => return,
             },
             _ => return,
         };
-        for c in text.chars().filter(|c| !c.is_control()) {
+        for c in text.chars().map(|c| if c == '\n' { ' ' } else { c }).filter(|c| !c.is_control()) {
             field.text.insert(field.at, c);
             field.at += 1;
         }
@@ -217,6 +310,7 @@ impl Dialog {
                 }
                 None => Outcome::Stay,
             },
+            Dialog::Find(f) => f.zones.iter().find(|z| z.0.contains(x, y)).map_or(Outcome::Close, |z| Outcome::Open(z.1)),
             _ => Outcome::Close,
         }
     }
@@ -225,10 +319,11 @@ impl Dialog {
     pub fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
         let plain = Style { fg: rgb(theme::WHITE), bg: PANEL, attrs: 0 };
         match self {
-            Dialog::Help { prefix } => {
+            Dialog::Help { prefix, next } => {
                 let r = panel(b, 72, KEYS.len() as u16 + 4, tr("KEYS", "操作"), theme::CYAN);
                 for (i, (k, en, ja)) in KEYS.iter().enumerate() {
-                    let (k, what) = (&k.replace("{p}", prefix), &tr(en, ja).replace("{p}", prefix));
+                    let name = |s: &str| s.replace("{p}", prefix).replace("{n}", next);
+                    let (k, what) = (&name(k), &name(tr(en, ja)));
                     let y = r.y as i32 + 2 + i as i32;
                     if y >= (r.y + r.h) as i32 - 1 {
                         break;
@@ -256,6 +351,16 @@ impl Dialog {
                 cursor(b, x, r.y as i32 + 2)
             }
             Dialog::Launch(l) => l.draw(b, plain),
+            Dialog::Find(f) => f.draw(b, plain),
+            Dialog::Instruct { panes, text } => {
+                let title = tr("INSTRUCT {}", "{} 体に指示").replace("{}", &panes.len().to_string());
+                let r = panel(b, 90.min(b.w.saturating_sub(4)), 6, &title, theme::GREEN);
+                let w = r.w.saturating_sub(6) as usize;
+                let x = text.draw(b, r.x as i32 + 3, r.y as i32 + 2, w, FIELD);
+                let hint = tr("enter send to all of them   esc cancel", "enter 全員に送る   esc やめる");
+                b.text(r.x as i32 + 3, r.y as i32 + 4, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
+                cursor(b, x, r.y as i32 + 2)
+            }
         }
     }
 }
@@ -571,6 +676,21 @@ mod tests {
     }
 
     #[test]
+    fn search_narrows_down() {
+        let c = |pane, name: &str, about: &str| Candidate { pane, sign: '●', color: theme::CYAN, name: name.into(), about: about.into() };
+        let mut d = Dialog::find(vec![c(1, "claude:api", "~/api ログインを直す"), c(2, "codex:web", "~/web tests"), c(3, "claude:web", "~/web ログインの見た目")]);
+        for ch in "ログイン WEB".chars() {
+            press(&mut d, KeyCode::Char(ch));
+        }
+        assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Open(3));
+        press(&mut d, KeyCode::Char('x'));
+        assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Stay, "nothing found");
+        let mut d = Dialog::find(vec![c(1, "a", ""), c(2, "b", "")]);
+        press(&mut d, KeyCode::Down);
+        assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Open(2));
+    }
+
+    #[test]
     fn clicks_choose_too() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = launch(dir.path());
@@ -584,7 +704,7 @@ mod tests {
     #[test]
     fn help_fits_its_frame_in_every_language() {
         for (k, en, ja) in KEYS {
-            assert!(width(k) <= 14, "{k}");
+            assert!(width(&k.replace("{p}", "ctrl+b").replace("{n}", "ctrl+]")) <= 14, "{k}");
             for s in [en, ja] {
                 let room = if k.is_empty() { 68 } else { 51 };
                 assert!(width(&s.replace("{p}", "ctrl+space")) <= room, "{s} takes {}", width(s));
@@ -595,7 +715,7 @@ mod tests {
     #[test]
     fn tiny_sizes_never_panic() {
         let dir = tempfile::tempdir().unwrap();
-        for mut d in [launch(dir.path()), Dialog::Help { prefix: "ctrl+b".into() }, Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
+        for mut d in [launch(dir.path()), Dialog::Help { prefix: "ctrl+b".into(), next: "ctrl+]".into() }, Dialog::instruct(vec![1]), Dialog::find(vec![Candidate { pane: 1, sign: '▲', color: theme::RED, name: "x".into(), about: "日本語".into() }]), Dialog::rename(1, "x"), Dialog::confirm("?", ClientMsg::List)] {
             for w in 0..20 {
                 for h in 0..12 {
                     d.draw(&mut Buffer::new(w, h));

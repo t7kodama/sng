@@ -31,6 +31,21 @@ pub fn parse_key(s: &str) -> Option<(KeyCode, KeyModifiers)> {
     Some((code, m))
 }
 
+/// Whether a key press is the configured key. Classic terminals send one byte for some
+/// Ctrl combinations, which comes back as another key: Ctrl+] as Ctrl+5, for example.
+pub fn is_key(e: &KeyEvent, (code, mods): (KeyCode, KeyModifiers)) -> bool {
+    if e.modifiers == mods && e.code == code {
+        return true;
+    }
+    match (code, e.code) {
+        (KeyCode::Char(want), KeyCode::Char(got)) if mods == KeyModifiers::CONTROL && e.modifiers == mods => {
+            control(want) == control(got) && !want.is_ascii_alphabetic()
+        }
+        (KeyCode::Char(want), KeyCode::Char(got)) if mods == KeyModifiers::CONTROL => got.is_control() && control(want) == got,
+        _ => false,
+    }
+}
+
 /// The Windows console reports AltGr as Ctrl+Alt. What it produces are signs and letters
 /// beyond a–z, which no real Ctrl+Alt shortcut does.
 pub fn resolve_altgr(mut e: KeyEvent) -> KeyEvent {
@@ -258,6 +273,19 @@ mod tests {
         assert_eq!(encode_mouse(&drag, 4, 9, sgr | mode::MOUSE_DRAG).unwrap(), b"\x1b[<34;5;10M");
         assert_eq!(encode_mouse(&ev(MouseEventKind::Moved), 4, 9, sgr | mode::MOUSE_MOTION).unwrap(), b"\x1b[<35;5;10M");
         assert_eq!(encode_mouse(&down, 4, 9, 0), None);
+    }
+
+    #[test]
+    fn configured_keys_are_recognized_in_every_disguise() {
+        let next = parse_key("ctrl+]").unwrap();
+        let k = |c, m| KeyEvent::new(Char(c), m);
+        for e in [k(']', M::CONTROL), k('5', M::CONTROL), k('\u{1d}', M::NONE)] {
+            assert!(is_key(&e, next), "{e:?}");
+        }
+        for e in [k(']', M::NONE), k('5', M::NONE), k('b', M::CONTROL), k('4', M::CONTROL)] {
+            assert!(!is_key(&e, next), "{e:?}");
+        }
+        assert!(is_key(&k('b', M::CONTROL), parse_key("ctrl+b").unwrap()));
     }
 
     #[test]

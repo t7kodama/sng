@@ -4,7 +4,9 @@ use super::keys::{encode_key, encode_mouse};
 use super::lang::tr;
 use super::theme::{self, rgb, status_color, status_sign};
 use super::world::{Screen, World};
+use crate::cli::duration;
 use crate::gfx::buffer::{fit, width, Buffer, Style};
+use crate::gfx::color::mix;
 use crate::layout::{Border, Dir, Rect};
 use crate::proto::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -23,10 +25,22 @@ pub enum Act {
     Open(PaneId),
     Send(ClientMsg),
     Copy(String),
+    /// FLOW: on to the next one.
+    Next,
+}
+
+/// What the status line shows in FLOW. It keeps its height: another one would change the
+/// size of every terminal, and make twenty agents redraw at once.
+pub struct FlowBand {
+    pub queue: Vec<PaneId>,
+    /// 1 right after a switch, fading to 0.
+    pub flash: f32,
+    pub next_key: String,
 }
 
 pub struct TermView {
     pub tab: TabId,
+    pub flow: Option<FlowBand>,
     size: (u16, u16),
     band: Vec<(u16, u16, Act)>,
     selection: Option<Selection>,
@@ -97,7 +111,7 @@ impl Selection {
 
 impl TermView {
     pub fn new(tab: TabId) -> TermView {
-        TermView { tab, size: (0, 0), band: Vec::new(), selection: None, drag: None, held: None, clicks: (0, 0, 0, Instant::now()) }
+        TermView { tab, flow: None, size: (0, 0), band: Vec::new(), selection: None, drag: None, held: None, clicks: (0, 0, 0, Instant::now()) }
     }
 
     /// Where panes go on a terminal of this size.
@@ -121,7 +135,10 @@ impl TermView {
     /// Draws everything and returns the cursor.
     pub fn draw(&mut self, world: &World, b: &mut Buffer) -> Option<Cursor> {
         self.size = (b.w, b.h);
-        self.draw_band(world, b);
+        match &self.flow {
+            Some(_) => self.draw_flow_band(world, b),
+            None => self.draw_band(world, b),
+        }
         let focus = self.focus(world);
         let mut cursor = None;
         for (id, r) in self.panes(world) {
@@ -224,6 +241,53 @@ impl TermView {
         if dropped > 0 {
             let used = b.text(x, 0, &format!(" +{dropped} "), Style { fg: rgb(theme::SLATE), bg, attrs: 0 });
             self.band.push((x as u16, (x + used) as u16, Act::Top));
+        }
+    }
+
+    /// Who this is, who is next, and how the others are doing.
+    fn draw_flow_band(&mut self, world: &World, b: &mut Buffer) {
+        let Some(flow) = &self.flow else { return };
+        self.band.clear();
+        let bg = Color::Rgb(16, 20, 34);
+        b.fill_rect(0, 0, b.w as i32, BAND as i32, Style { bg, ..Style::default() });
+        let mut x = b.text(0, 0, " ◉ FLOW ", Style { fg: rgb(theme::GREEN), bg, attrs: attr::BOLD });
+        self.band.push((0, x as u16, Act::Top));
+
+        let age = world.at.elapsed().as_millis() as u64;
+        let current = self.focus(world);
+        if let Some(p) = current.and_then(|c| world.pane(c)) {
+            // The name lights up when the screen has changed: look whom you are talking to.
+            let color = mix(status_color(p.status), theme::WHITE, flow.flash);
+            let s = format!(" {} {} {} ", status_sign(p.status), p.name, duration(p.since_ms + age));
+            x += b.text(x, 0, &s, Style { fg: Color::Rgb(8, 10, 20), bg: rgb(color), attrs: attr::BOLD });
+        }
+
+        let working = world.count(Status::Working);
+        let rest: Vec<&PaneInfo> = flow.queue.iter().filter(|q| Some(**q) != current).filter_map(|q| world.pane(*q)).collect();
+        let next = format!(" {} {} ", flow.next_key, tr("next", "次へ"));
+        let load = format!(" ●{working}/{} ", world.state.panes.len());
+        let mut end = b.w as i32;
+        for (s, act, fg) in [(next, Act::Next, theme::WHITE), (load, Act::Top, theme::CYAN)] {
+            let w = width(&s) as i32;
+            if end - w > x + 4 {
+                end -= w;
+                b.text(end, 0, &s, Style { fg: rgb(fg), bg, attrs: 0 });
+                self.band.push((end as u16, (end + w) as u16, act));
+            }
+        }
+        for (i, p) in rest.iter().enumerate() {
+            let s = format!(" {} {} {} ", status_sign(p.status), p.name, duration(p.since_ms + age));
+            let more = format!(" +{} ", rest.len() - i);
+            let last = i + 1 == rest.len();
+            if x + width(&s) as i32 + if last { 0 } else { width(&more) as i32 } > end {
+                if x + width(&more) as i32 <= end {
+                    b.text(x, 0, &more, Style { fg: rgb(theme::SLATE), bg, attrs: 0 });
+                }
+                break;
+            }
+            let used = b.text(x, 0, &s, Style { fg: rgb(status_color(p.status)), bg, attrs: 0 });
+            self.band.push((x as u16, (x + used) as u16, Act::Open(p.id)));
+            x += used;
         }
     }
 
@@ -467,6 +531,24 @@ mod tests {
         let x = band.find("codex").unwrap() as u16;
         assert_eq!(v.mouse(&mouse(Down(MouseButton::Left), x, 0), &w), [Act::Open(3)]);
         assert_eq!(v.mouse(&mouse(Down(MouseButton::Left), 2, 0), &w), [Act::Top]);
+    }
+
+    #[test]
+    fn the_flow_band_says_who_is_next() {
+        let mut w = world(110, 20);
+        w.state.panes[1].status = Status::Done;
+        let mut v = TermView::new(10);
+        v.flow = Some(FlowBand { queue: vec![3, 1, 2], flash: 0.0, next_key: "ctrl+]".into() });
+        let mut b = Buffer::new(110, 20);
+        v.draw(&w, &mut b);
+        let band = line(&b, 0);
+        let at = |s: &str| band.find(s).unwrap_or_else(|| panic!("{s} in {band}"));
+        assert!(at("claude:api") < at("codex:web") && at("codex:web") < at("sh:api") && at("sh:api") < at("ctrl+] next"));
+        let x = b.w - 3;
+        assert_eq!(v.mouse(&mouse(Down(MouseButton::Left), x, 0), &w), [Act::Next]);
+        for cols in 1..60 {
+            v.draw(&w, &mut Buffer::new(cols, 5));
+        }
     }
 
     #[test]

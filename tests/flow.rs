@@ -1,0 +1,298 @@
+//! Handling many agents at once, the way a person does it.
+#![cfg(unix)]
+mod common;
+use common::terminal::*;
+use common::*;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const NEXT: &str = "\x1d"; // ctrl+]
+const PREFIX: &str = "\x02";
+
+/// Agents that ask, work for a while when answered, and then ask again or finish.
+/// What each of them was told ends up in `log`, one line per answer.
+struct Crew {
+    s: Server,
+    log: PathBuf,
+}
+
+impl Crew {
+    fn new(fx: &str, more: &str) -> Crew {
+        let s = Server::with(&[], &format!("intro = false\nfx = \"{fx}\"\nshell = [\"sh\"]\n{more}"));
+        script(
+            s.path(),
+            "claude",
+            r#"for name; do :; done # the last argument
+title() { printf '\033]0;%s job\007' "$1"; }
+clear() { printf '\033[2J\033[H'; }
+rule() { printf -- '────────────\n'; }
+ask() { clear; rule; printf ' %s wants to do step %s\n ❯ 1. Yes\n Esc to cancel' "$name" "$n"; title '✳'; }
+finish() { clear; printf '● %s has finished step %s\n' "$name" "$n"; rule; printf '❯ \n'; rule; printf '? for shortcuts'; title '✳'; }
+printf '\033[?2004h'
+n=1
+title '⠂'; sleep "${DELAY:-0}"
+if [ "$MODE" = finish ]; then sleep 0.4; finish; elif [ "$MODE" != busy ]; then ask; fi
+while read x; do
+  printf '%s|%s|%s\n' "$name" "$n" "$x" >> "$LOG"
+  n=$((n + 1)); title '⠂'; clear; echo "$name is working"; sleep "${WORK:-60}"
+  if [ "$MODE" = finish ]; then finish; else ask; fi
+done"#,
+        );
+        let log = s.path().join("log");
+        std::fs::write(&log, "").unwrap();
+        Crew { s, log }
+    }
+
+    fn add(&self, name: &str, env: &[(&str, &str)]) {
+        let agent = self.s.path().join("claude");
+        let mut c = self.s.command(&["new", "--name", name, "--", agent.to_str().unwrap(), name]);
+        c.env("LOG", &self.log).envs(env.iter().copied());
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // Waiting times decide the order, so give each its own.
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    fn told(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap().lines().map(|l| l.to_string()).collect()
+    }
+}
+
+fn wait_flow(t: &Terminal, who: &str) {
+    t.wait(&format!("{who} in FLOW"), |l| l[0].contains("FLOW") && l[1..].iter().any(|x| x.contains(&format!("{who} wants")) || x.contains(&format!("{who} has"))));
+}
+
+#[test]
+fn answering_brings_up_the_next_one() {
+    for fx in ["off", "high"] {
+        let c = Crew::new(fx, "");
+        for name in ["ann", "bob", "cid"] {
+            c.add(name, &[]);
+        }
+        c.add("dan", &[("MODE", "busy")]);
+        let t = Terminal::open(&c.s, 120, 32);
+        t.wait_text("BLOCKED 3");
+        t.keys(" ");
+        for (who, key) in [("ann", "a"), ("bob", "b"), ("cid", "c")] {
+            wait_flow(&t, who);
+            std::thread::sleep(Duration::from_millis(350)); // read it
+            t.keys(&format!("{key}\r"));
+        }
+        t.wait("the top screen, once nobody waits", |l| l[0].contains("AGENTS 4") && l[0].contains("FLOW"));
+        assert_eq!(c.told(), ["ann|1|a", "bob|1|b", "cid|1|c"]);
+        // Someone new turns up, and is shown without being asked for.
+        std::thread::sleep(Duration::from_millis(900));
+        c.add("eve", &[]);
+        wait_flow(&t, "eve");
+    }
+}
+
+#[test]
+fn next_goes_on_without_an_answer() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[]);
+    c.add("bob", &[]);
+    c.add("cid", &[("MODE", "finish")]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait("everyone", |l| l[0].contains("BLOCKED 2") && l[0].contains("DONE 1"));
+    t.keys(" ");
+    wait_flow(&t, "ann");
+    t.keys(NEXT);
+    wait_flow(&t, "bob");
+    t.keys(NEXT);
+    wait_flow(&t, "cid"); // finished work after questions, but before those put off
+    t.keys(NEXT);
+    wait_flow(&t, "ann");
+    t.keys(&format!("{PREFIX}u"));
+    wait_flow(&t, "cid");
+    t.keys(&format!("{PREFIX} "));
+    t.wait("the top screen, without FLOW", |l| l[0].contains("AGENTS") && !l[0].contains("FLOW"));
+    t.wait("cid is dealt with", |l| !l[0].contains("DONE"));
+    assert!(c.told().is_empty());
+}
+
+#[test]
+fn it_does_not_interrupt_a_dialog() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("DELAY", "2.5")]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("ann");
+    t.keys(" ");
+    t.wait("armed", |l| l[0].contains("FLOW"));
+    t.keys("n");
+    t.wait_text("Claude Code");
+    t.wait_text("BLOCKED 1");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(t.screen().iter().any(|l| l.contains("Claude Code")), "still choosing");
+    t.keys("\x1b");
+    wait_flow(&t, "ann");
+}
+
+#[test]
+fn the_queue_shows_who_wants_what() {
+    let c = Crew::new("high", "");
+    c.add("ann", &[]);
+    c.add("bob", &[("MODE", "finish")]);
+    for i in 0..10 {
+        c.add(&format!("busy{i}"), &[("MODE", "busy")]);
+    }
+    let t = Terminal::open(&c.s, 170, 48);
+    t.wait_text("WAITING 2");
+    t.wait("the gist of a question", |l| l.iter().any(|x| x.contains("ann") && x.contains("ann wants to do step 1")));
+    t.wait("the gist of an answer", |l| l.iter().any(|x| x.contains("bob") && x.contains("bob has finished step 1")));
+    let y = t.screen().iter().position(|x| x.contains("bob has finished") && !x.contains('│')).unwrap();
+    let x = t.screen()[y].chars().take_while(|c| *c != 'b').count() as u16;
+    t.click(x + 2, y as u16);
+    t.wait_inside("bob has finished");
+}
+
+#[test]
+fn numbers_reach_beyond_nine() {
+    let c = Crew::new("off", "");
+    for i in 1..=12 {
+        c.add(&format!("no{i}"), &[]);
+    }
+    let t = Terminal::open(&c.s, 170, 48);
+    t.wait_text("no12");
+    t.keys("12");
+    t.wait_inside("no12 wants");
+    t.keys(&format!("{PREFIX}3"));
+    t.wait_inside("no3 wants"); // no agent has a number starting with 3 besides 3
+    let start = Instant::now();
+    t.keys(&format!("{PREFIX}1"));
+    t.wait_inside("no1 wants");
+    assert!(start.elapsed() > Duration::from_millis(300), "waited for a second digit");
+    assert!(c.told().is_empty(), "digits never leak into a terminal: {:?}", c.told());
+}
+
+#[test]
+fn search_finds_by_what_is_wanted() {
+    let c = Crew::new("off", "");
+    for name in ["ann", "bob", "cid"] {
+        c.add(name, &[]);
+    }
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 3");
+    t.keys("/");
+    t.wait_text("FIND");
+    t.keys("step cid\r");
+    t.wait_inside("cid wants");
+    t.keys(&format!("{PREFIX}/"));
+    t.wait_text("FIND");
+    t.keys("bo\r");
+    t.wait_inside("bob wants");
+}
+
+#[test]
+fn one_instruction_for_all_who_are_free() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[("MODE", "finish")]);
+    c.add("bob", &[("MODE", "finish")]);
+    c.add("cid", &[]); // asks something: must not be answered by accident
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait("everyone", |l| l[0].contains("BLOCKED 1") && l[0].contains("DONE 2"));
+    t.keys("a");
+    t.wait("two marks", |l| l.iter().map(|x| x.matches('✓').count()).sum::<usize>() == 2);
+    t.keys("i");
+    t.wait_text("INSTRUCT 2");
+    t.keys("commit it\r");
+    let start = Instant::now();
+    while c.told().len() < 2 && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut told = c.told();
+    told.sort();
+    assert_eq!(told, ["ann|1|\x1b[200~commit it\x1b[201~", "bob|1|\x1b[200~commit it\x1b[201~"]);
+    t.wait_gone("✓");
+}
+
+/// The question on screen: who asks, and for which step.
+fn asked(screen: &[String]) -> Option<(String, String)> {
+    let line = screen[1..].iter().find(|l| l.contains(" wants to do step "))?;
+    let (who, step) = line.trim().split_once(" wants to do step ")?;
+    // Not while it is still sliding in.
+    let settled = who.starts_with("agent") && step.trim().parse::<u32>().is_ok() && line.starts_with(' ') && !line.starts_with("  ");
+    (settled && screen[0].contains("FLOW")).then(|| (who.to_string(), step.trim().to_string()))
+}
+
+/// Twenty agents keep asking. The operator answers whoever is on screen with the name and
+/// step they read there. Whatever reaches the wrong agent shows up in the log.
+fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
+    // For longer soaks: ANSWERS=300 SEED=7 cargo test --release --test flow impatient
+    let number = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+    let (answers, seed) = (number("ANSWERS").unwrap_or(answers), number("SEED").unwrap_or(1));
+    let mut rng = sng::gfx::rng::Rng::new(seed as u64);
+    let c = Crew::new(fx, "");
+    for i in 0..20 {
+        let work = format!("{}.{}", 1 + i % 4, i % 10);
+        c.add(&format!("agent{i:02}"), &[("WORK", &work)]);
+    }
+    let t = Terminal::open(&c.s, 180, 50);
+    t.wait_text("BLOCKED 20");
+    t.keys(" ");
+    let mut waits = Vec::new();
+    let mut last: Option<(String, String)> = None;
+    let mut sent = Instant::now();
+    let mut given = Vec::new();
+    for i in 0..answers {
+        let start = Instant::now();
+        let now = loop {
+            let now = asked(&t.screen());
+            if now.is_some() && now != last {
+                break now.unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "stuck after {i} answers:\n{}", t.screen().join("\n"));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if i > 0 {
+            waits.push(sent.elapsed());
+        }
+        // Reading takes a person longer than the guard after a switch.
+        std::thread::sleep(Duration::from_millis(330));
+        let type_out = |text: &str| {
+            for ch in text.chars() {
+                t.keys(&ch.to_string());
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        };
+        type_out(&format!("{}-{}\r", now.0, now.1));
+        sent = Instant::now();
+        if impatient {
+            // Goes on typing, thinking they are still with the same agent.
+            for k in 0..rng.below(6) {
+                std::thread::sleep(Duration::from_millis(40 + rng.below(700) as u64));
+                type_out(&format!("<{}.{k}>", now.0));
+            }
+            sent = Instant::now();
+        }
+        given.push(format!("{}-{}", now.0, now.1));
+        last = Some(now);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let told = c.told();
+    for line in &told {
+        let [who, step, what] = line.split('|').collect::<Vec<_>>()[..] else { panic!("{line}") };
+        assert!(what.ends_with(&format!("{who}-{step}")), "wrong or damaged answer: {line}");
+        // Extra typing may only have reached the one it was meant for.
+        for part in what.split('<').skip(1) {
+            assert!(part.starts_with(who), "misdelivered: {line}");
+        }
+    }
+    let lost: Vec<&String> = given.iter().filter(|g| !told.iter().any(|t| t.ends_with(g.as_str()))).collect();
+    assert!(lost.is_empty(), "never arrived: {lost:?}\n{told:#?}");
+    waits.sort();
+    waits
+}
+
+#[test]
+fn twenty_agents_without_a_misdelivery() {
+    let waits = operate("high", 30, false);
+    let (median, worst) = (waits[waits.len() / 2], waits[waits.len() - 1]);
+    println!("next one on screen after {median:?} (median), {worst:?} (worst)");
+    assert!(median < Duration::from_millis(1200), "{median:?}");
+}
+
+#[test]
+fn impatient_typing_never_reaches_the_next_agent() {
+    operate("off", 20, true);
+}

@@ -54,6 +54,8 @@ pub struct Preset {
 pub struct Config {
     /// The key that starts a command inside a terminal. Press it twice to send it.
     pub prefix: String,
+    /// In FLOW: go on to the next one without an answer.
+    pub next: String,
     pub fx: Fx,
     /// Frames per second of the top screen. 0: 15, 30 or 60, depending on `fx`.
     pub fps: u32,
@@ -81,6 +83,7 @@ impl Default for Config {
         let preset = |name: &str, cmd: &[&str]| Preset { name: name.into(), command: cmd.iter().map(|s| s.to_string()).collect() };
         Config {
             prefix: "ctrl+b".into(),
+            next: "ctrl+]".into(),
             fx: Fx::High,
             fps: 0,
             colors: Colors::Auto,

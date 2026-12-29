@@ -5,7 +5,8 @@
 //! with an agent the human was not looking at.
 
 use super::world::World;
-use crate::proto::{PaneId, Status};
+use crate::proto::{PaneId, PaneInfo, Status};
+use crate::server::detect::detect;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,8 @@ use std::time::{Duration, Instant};
 pub const SILENCE: Duration = Duration::from_millis(500);
 /// Nobody reads a new screen faster than this; such keys were meant for the last one.
 pub const GUARD: Duration = Duration::from_millis(300);
+/// A run of keys ends with a pause of this length.
+const PAUSE: Duration = Duration::from_millis(250);
 /// A request has to last this long before the screen changes for it.
 const WAKE: Duration = Duration::from_millis(300);
 /// How long hands have to be off the top screen before it may be replaced.
@@ -38,6 +41,8 @@ pub struct Flow {
     /// Something was typed for the current question.
     answered: bool,
     switched: Option<Instant>,
+    /// The last key that was kept from a pane it was not meant for.
+    dropped: Option<Instant>,
     /// Put off: in which order, for the state since when, and at what time.
     later: HashMap<PaneId, (u64, Instant, Instant)>,
     rank: u64,
@@ -52,6 +57,13 @@ fn since(world: &World, pane: PaneId) -> Option<Instant> {
     world.at.checked_sub(Duration::from_millis(p.since_ms))
 }
 
+/// Whether a pane that counts as working shows a question or the end of its work. The
+/// server waits a little to be sure of that, but the human has seen it.
+fn asks_already(world: &World, p: &PaneInfo) -> bool {
+    let shows = world.screens.get(&p.id).and_then(|s| detect(&p.kind, &p.title, &s.text()));
+    matches!(shows, Some(Status::Blocked | Status::Idle))
+}
+
 pub fn is_waiting(s: Status) -> bool {
     matches!(s, Status::Blocked | Status::Done)
 }
@@ -59,6 +71,11 @@ pub fn is_waiting(s: Status) -> bool {
 impl Flow {
     pub fn on(&self) -> bool {
         self.on
+    }
+
+    /// When the screen last changed on its own or by request.
+    pub fn switched(&self) -> Option<Instant> {
+        self.switched.filter(|_| self.on)
     }
 
     pub fn current(&self) -> Option<PaneId> {
@@ -105,7 +122,12 @@ impl Flow {
         if !self.on {
             return true;
         }
-        if self.current.is_some() && self.switched.is_some_and(|t| now.duration_since(t) < GUARD) {
+        // Who begins to type right after a switch still has the last screen in mind, and
+        // that is true for all they type until they pause.
+        let early = self.switched.is_some_and(|t| now.duration_since(t) < GUARD);
+        let same_run = self.dropped.is_some_and(|t| now.duration_since(t) < PAUSE);
+        if self.current.is_some() && (early || same_run) {
+            self.dropped = Some(now);
             return false;
         }
         self.last_key = Some(now);
@@ -133,7 +155,7 @@ impl Flow {
             let fresh = since(world, current).zip(self.last_key).is_some_and(|(s, k)| s > k);
             self.answered &= !fresh;
         }
-        if self.answered && p.status == Status::Working && silent(SILENCE) {
+        if self.answered && p.status == Status::Working && silent(SILENCE) && !asks_already(world, p) {
             self.handled += 1;
             return self.go_on(now, world);
         }
@@ -196,7 +218,7 @@ impl Flow {
     }
 
     fn open(&mut self, p: PaneId, now: Instant) -> Step {
-        (self.current, self.answered, self.switched) = (Some(p), false, Some(now));
+        (self.current, self.answered, self.switched, self.dropped) = (Some(p), false, Some(now), None);
         Step::Open(p)
     }
 }
@@ -323,15 +345,41 @@ mod tests {
     }
 
     #[test]
-    fn keys_right_after_a_switch_are_dropped_but_not_for_long() {
+    fn typing_that_began_before_the_switch_is_dropped_as_a_whole() {
         let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
         s.flow.start(s.now, &s.world);
-        for _ in 0..2 {
+        for _ in 0..12 {
             s.wait(100);
-            assert!(!s.key(), "too fast to be an answer to what has just appeared");
+            assert!(!s.key(), "one run of keys, started too early to be an answer");
         }
-        s.wait(101);
-        assert!(s.key(), "typing does not prolong it");
+        s.wait(260);
+        assert!(s.key(), "after a pause it is a new thought");
+        s.wait(50);
+        assert!(s.key());
+    }
+
+    #[test]
+    fn an_answer_after_the_guard_is_taken_at_once() {
+        let mut s = Sim::new(&[(Blocked, 10)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(301);
+        assert!(s.key());
+    }
+
+    #[test]
+    fn a_question_on_screen_counts_before_its_state_arrives() {
+        // The server needs a moment to be sure; the human already reads.
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1000);
+        s.key();
+        s.becomes(1, Working);
+        let dialog = ["────────────", " May I?", " ❯ 1. Yes", " Esc to cancel"];
+        s.world.apply(&crate::client::world::fake_screen(1, 40, 10, &dialog));
+        s.wait(600);
+        assert_eq!(s.tick(), Step::Stay);
+        s.world.apply(&crate::client::world::fake_screen(1, 40, 10, &["✻ Pondering…"]));
+        assert_eq!(s.tick(), Step::Open(2));
     }
 
     #[test]

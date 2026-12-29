@@ -53,13 +53,18 @@ impl Hole {
         shadow / SHADOW
     }
 
+    /// Center and shadow radius for a screen of that size.
+    pub fn geometry(w: usize, h: usize) -> (f32, f32, f32) {
+        (w as f32 / 2.0, h as f32 * 0.49, Hole::unit(w, h) * SHADOW)
+    }
+
     pub fn shadow(&self) -> f32 {
         self.unit * SHADOW
     }
 
     pub fn new(w: usize, h: usize) -> Hole {
         let unit = Hole::unit(w, h);
-        let (cx, cy) = (w as f32 / 2.0, h as f32 * 0.49);
+        let (cx, cy, _) = Hole::geometry(w, h);
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
         let rows = h.div_ceil(threads).max(1);
         let strips: Vec<_> = std::thread::scope(|s| {

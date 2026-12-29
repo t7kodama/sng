@@ -11,25 +11,78 @@ use crate::proto::*;
 /// Seconds. Long enough to be felt, too short to wait for.
 const DIVE: f32 = 0.30;
 const SURFACE: f32 = 0.24;
+const SLIDE: f32 = 0.14;
 
 pub struct Transition {
     card: Rect,
     t: f32,
-    into: bool,
+    kind: Kind,
     rng: Rng,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Dive,
+    Surface,
+    Slide,
 }
 
 impl Transition {
     pub fn dive(card: Rect) -> Transition {
-        Transition { card, t: 0.0, into: true, rng: Rng::new(card.x as u64 * 7919 + card.y as u64) }
+        Transition { card, t: 0.0, kind: Kind::Dive, rng: Rng::new(card.x as u64 * 7919 + card.y as u64) }
     }
 
     pub fn surface(card: Rect) -> Transition {
-        Transition { into: false, ..Transition::dive(card) }
+        Transition { kind: Kind::Surface, ..Transition::dive(card) }
+    }
+
+    /// From one terminal to the next, below the status line.
+    pub fn slide() -> Transition {
+        Transition { kind: Kind::Slide, ..Transition::dive(Rect::default()) }
+    }
+
+    pub fn is_slide(&self) -> bool {
+        self.kind == Kind::Slide
+    }
+
+    /// `out` holds the new terminal, which pushes the old one out to the left.
+    pub fn draw_slide(&self, old: &Buffer, out: &mut Buffer) {
+        if (old.w, old.h) != (out.w, out.h) || out.w < 4 {
+            return;
+        }
+        let t = 1.0 - (1.0 - self.t.clamp(0.0, 1.0)).powi(3);
+        let shift = (out.w as f32 * t) as usize;
+        let w = out.w as usize;
+        for y in super::termview::BAND..out.h {
+            let row = out.row_mut(y);
+            let mut next: Vec<Cell> = (shift..w).map(|x| old.get(x as u16, y).clone()).chain(row[..shift].iter().cloned()).collect();
+            // Halves of wide characters at the seam and the edges.
+            for i in [0, w - shift] {
+                if next.get(i).is_some_and(|c| c.ch == '\0') {
+                    next[i] = Cell::default();
+                }
+            }
+            for i in [w - shift, w] {
+                if i > 0 && next.get(i).is_none_or(|c| c.ch != '\0') && wide(&next[i - 1]) {
+                    next[i - 1] = Cell::default();
+                }
+            }
+            if shift > 0 && shift < w {
+                next[w - shift] = Cell { ch: '▏', fg: rgb(theme::GREEN), ..Cell::default() };
+                if next.get(w - shift + 1).is_some_and(|c| c.ch == '\0') {
+                    next[w - shift + 1] = Cell::default();
+                }
+            }
+            row.clone_from_slice(&next);
+        }
     }
 
     pub fn advance(&mut self, dt: f32) {
-        self.t += dt / if self.into { DIVE } else { SURFACE };
+        self.t += dt / match self.kind {
+            Kind::Dive => DIVE,
+            Kind::Surface => SURFACE,
+            Kind::Slide => SLIDE,
+        };
     }
 
     pub fn done(&self) -> bool {
@@ -39,7 +92,7 @@ impl Transition {
     /// How far the window is open: 0 the card, 1 the whole screen.
     fn open(&self) -> f32 {
         let t = self.t.clamp(0.0, 1.0);
-        if self.into {
+        if self.kind == Kind::Dive {
             // Hesitates, then falls.
             t * t * (3.0 - 2.0 * t) * t.sqrt()
         } else {
@@ -83,7 +136,7 @@ impl Transition {
                     let (dx, dy) = (fx - mx, (fy - my) * 2.0);
                     let r = (dx * dx + dy * dy).sqrt();
                     let ray = ((dy.atan2(dx) * 23.0).sin() * 43758.547).fract().abs();
-                    let run = (r * 0.07 - self.t * 5.0 * if self.into { 1.0 } else { -1.0 } + ray * 7.0).rem_euclid(1.0);
+                    let run = (r * 0.07 - self.t * 5.0 * if self.kind == Kind::Dive { 1.0 } else { -1.0 } + ray * 7.0).rem_euclid(1.0);
                     let near = 1.0 - (o * 0.55);
                     let cell = out.get(x, y).clone();
                     let dimmed = Cell { fg: shade(cell.fg, near), bg: shade(cell.bg, near), ..cell };
@@ -96,6 +149,10 @@ impl Transition {
             }
         }
     }
+}
+
+fn wide(c: &Cell) -> bool {
+    unicode_width::UnicodeWidthChar::width(c.ch) == Some(2)
 }
 
 fn shade(c: Color, f: f32) -> Color {
@@ -170,6 +227,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sliding_never_tears_wide_characters() {
+        let (_, term) = screens();
+        let mut old = Buffer::new(80, 24);
+        for y in 0..24 {
+            old.text(1, y, &"漢字ばかり".repeat(8), Style::default());
+        }
+        for i in 0..=30 {
+            let mut t = Transition::slide();
+            t.t = i as f32 / 30.0;
+            let mut out = term.clone();
+            t.draw_slide(&old, &mut out);
+            for y in 0..24 {
+                for x in 0..80 {
+                    let second = x + 1 < 80 && out.get(x + 1, y).ch == '\0';
+                    assert_eq!(wide(out.get(x, y)), second, "{i}: {x},{y}");
+                }
+            }
+        }
+        let mut t = Transition::slide();
+        t.t = 1.0;
+        let mut out = term.clone();
+        t.draw_slide(&old, &mut out);
+        assert_eq!(out, term);
     }
 
     #[test]

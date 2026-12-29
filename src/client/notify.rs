@@ -3,6 +3,7 @@
 use crate::config::Notify;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Bytes that make the user's terminal ask for attention.
 pub fn alert(how: Notify, message: &str) -> Vec<u8> {
@@ -13,6 +14,41 @@ pub fn alert(how: Notify, message: &str) -> Vec<u8> {
             let clean: String = message.chars().filter(|c| !c.is_control()).collect();
             format!("\x07\x1b]9;sng: {clean}\x1b\\").into_bytes()
         }
+    }
+}
+
+/// With twenty agents something is always up. Calls that come close together become one.
+#[derive(Default)]
+pub struct Alerts {
+    last: Option<Instant>,
+    waiting: bool,
+}
+
+const REST: Duration = Duration::from_secs(8);
+
+impl Alerts {
+    /// Someone calls. True if the human should hear it right now.
+    pub fn call(&mut self, now: Instant) -> bool {
+        if self.last.is_some_and(|t| now.duration_since(t) < REST) {
+            self.waiting = true;
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// True once when calls have been held back long enough.
+    pub fn due(&mut self, now: Instant) -> bool {
+        let due = self.waiting && self.last.is_none_or(|t| now.duration_since(t) >= REST);
+        if due {
+            (self.waiting, self.last) = (false, Some(now));
+        }
+        due
+    }
+
+    /// The human has seen for themselves.
+    pub fn settle(&mut self) {
+        self.waiting = false;
     }
 }
 
@@ -73,6 +109,20 @@ mod tests {
         assert_eq!(s, "\x07\x1b]9;sng: evil]52;c;AAAAname needs you\x1b\\");
         assert_eq!(alert(Notify::Bell, "x"), b"\x07");
         assert!(alert(Notify::Off, "x").is_empty());
+    }
+
+    #[test]
+    fn a_swarm_calls_once() {
+        let (mut a, t) = (Alerts::default(), Instant::now());
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(a.call(at(0)));
+        assert!(!a.call(at(100)) && !a.call(at(200)) && !a.due(at(7000)));
+        assert!(a.due(at(8000)));
+        assert!(!a.due(at(8100)), "once");
+        assert!(!a.call(at(9000)));
+        a.settle();
+        assert!(!a.due(at(60_000)));
+        assert!(a.call(at(60_000)));
     }
 
     #[test]

@@ -4,11 +4,13 @@
 //! still busy with a frame the next one is simply not made, so a slow terminal gets fewer
 //! frames instead of a queue of old ones, and keys are never stuck behind drawing.
 use super::conn::Conn;
-use super::dialog::{Dialog, Outcome};
+use super::dialog::{Candidate, Dialog, Outcome};
+use super::flow::{Flow, Step};
+use super::keys::is_key;
 use super::notify;
-use super::termview::{Act, TermView};
+use super::termview::{Act, FlowBand, TermView};
 use super::theme::{self, rgb};
-use super::top::{Hit, Top};
+use super::top::{cards, Hit, Top};
 use super::transition::Transition;
 use super::world::World;
 use super::lang::{self, tr};
@@ -46,6 +48,11 @@ const HOLD: Duration = Duration::from_secs(4);
 /// Shortest time between two clipboard writes by applications.
 const CLIPBOARD_REST: Duration = Duration::from_millis(250);
 
+/// How long a number may wait for its second digit.
+const SECOND_DIGIT: Duration = Duration::from_millis(450);
+/// The name in the FLOW band glows this long after a switch.
+const FLASH: Duration = Duration::from_millis(600);
+
 /// Input that belongs to a pane that does not exist yet.
 struct Held {
     since: Instant,
@@ -57,6 +64,13 @@ struct App {
     conn: Conn,
     config: Config,
     prefix: (KeyCode, KeyModifiers),
+    next: (KeyCode, KeyModifiers),
+    flow: Flow,
+    /// A number that may still get a second digit.
+    digits: Option<(usize, Instant)>,
+    alerts: notify::Alerts,
+    /// The last terminal frame, to slide out when FLOW goes on.
+    shown: Buffer,
     cwd: PathBuf,
     size: (u16, u16),
     world: World,
@@ -94,6 +108,8 @@ struct App {
 pub fn run(config: Config) -> Result<()> {
     let prefix = super::keys::parse_key(&config.prefix);
     let Some(prefix) = prefix else { bail!("the prefix `{}` in the configuration is not a key", config.prefix) };
+    let next = super::keys::parse_key(&config.next);
+    let Some(next) = next else { bail!("`next = {:?}` in the configuration is not a key", config.next) };
     lang::set(config.lang);
     let conn = Conn::open_or_start(&crate::paths::runtime())?;
     let mut server = conn.stream.try_clone()?;
@@ -128,6 +144,11 @@ pub fn run(config: Config) -> Result<()> {
         conn,
         config,
         prefix,
+        next,
+        flow: Flow::default(),
+        digits: None,
+        alerts: notify::Alerts::default(),
+        shown: Buffer::new(0, 0),
         cwd,
         size,
         world: World::default(),
@@ -326,6 +347,7 @@ impl App {
         while self.quit.is_none() {
             let now = Instant::now();
             let timeout = if self.animated() || self.dirty { due.saturating_duration_since(now) } else { Duration::from_millis(250) };
+            let timeout = if self.flow.on() || self.digits.is_some() { timeout.min(Duration::from_millis(40)) } else { timeout };
             // While a frame is being written there is nothing to hurry for but messages.
             let timeout = if writing { timeout.max(Duration::from_millis(5)) } else { timeout };
             match rx.recv_timeout(timeout) {
@@ -348,6 +370,7 @@ impl App {
             let dt = now.duration_since(last).as_secs_f32();
             last = now;
             self.world.tick(dt);
+            self.attend(now)?;
             if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST) {
                 self.toast = None;
                 self.dirty = true;
@@ -374,6 +397,9 @@ impl App {
             }
             // On a terminal that struggles, ignore ever larger color changes.
             let tolerance = if self.term.is_some() && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
+            if self.flow.on() && self.term.is_some() && self.transition.is_none() {
+                self.shown.clone_from(&frame);
+            }
             let mut bytes = painter.present(&frame, cursor, tolerance);
             bytes.append(&mut self.extra);
             self.dirty = false;
@@ -393,12 +419,55 @@ impl App {
         Ok(())
     }
 
+    /// Everything that happens because time has passed.
+    fn attend(&mut self, now: Instant) -> Result<()> {
+        if let Some((n, _)) = self.digits.filter(|d| now.duration_since(d.1) > SECOND_DIGIT) {
+            self.digits = None;
+            self.open_index(n)?;
+        }
+        let busy = self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some() || self.transition.is_some();
+        let step = self.flow.tick(now, &self.world, busy);
+        self.follow(step)?;
+        self.dirty |= self.flow.switched().is_some_and(|t| now.duration_since(t) < FLASH) && self.term.is_some();
+        let queue = self.flow.queue(&self.world);
+        if queue.is_empty() {
+            self.alerts.settle();
+        } else if self.alerts.due(now) {
+            let message = match (&queue[..], self.world.pane(queue[0])) {
+                ([_], Some(p)) => tr("{} needs you", "{} が返事を待っています").replace("{}", &p.name),
+                _ => tr("{} agents are waiting for you", "{} 体が返事を待っています").replace("{}", &queue.len().to_string()),
+            };
+            self.extra.extend(notify::alert(self.config.notify, &message));
+            self.dirty = true;
+        }
+        let world = &self.world;
+        self.top.ops.marks.retain(|m| world.pane(*m).is_some());
+        (self.top.ops.queue, self.top.ops.flow, self.top.ops.digits) = (queue, self.flow.on(), self.digits.map(|d| d.0));
+        Ok(())
+    }
+
     fn animated(&self) -> bool {
         self.term.is_none() && self.top.alive()
     }
 
     fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
+        if let Some(t) = &mut self.term {
+            t.flow = self.flow.on().then(|| FlowBand {
+                queue: self.top.ops.queue.clone(),
+                flash: self.flow.switched().map_or(0.0, |t| 1.0 - t.elapsed().as_secs_f32() / FLASH.as_secs_f32()).max(0.0),
+                next_key: self.config.next.clone(),
+            });
+        }
         if let Some(mut t) = self.transition.take() {
+            if t.is_slide() {
+                let cursor = self.term.as_mut().and_then(|v| v.draw(&self.world, b));
+                if self.config.force_dark {
+                    darken(b);
+                }
+                t.draw_slide(&self.other, b);
+                self.transition = Some(t);
+                return cursor;
+            }
             if let Some(term) = &mut self.term {
                 if (self.other.w, self.other.h) != (b.w, b.h) {
                     self.other = Buffer::new(b.w, b.h);
@@ -555,6 +624,8 @@ impl App {
                 if let Some(t) = &self.term {
                     if self.world.tab(t.tab).is_some() {
                         self.awaited = None;
+                    } else if self.flow.on() {
+                        // FLOW knows where to go from here.
                     } else if self.awaited != Some(t.tab) {
                         self.close_term()?;
                     }
@@ -598,7 +669,8 @@ impl App {
             Event::Exited { code } if *code != 0 && !self.window_focused => tr("{} has failed", "{} が異常終了しました").replace("{}", name),
             _ => return,
         };
-        if !looking {
+        // In FLOW, whoever calls is shown soon enough.
+        if !looking && !(self.flow.on() && self.window_focused) && self.alerts.call(Instant::now()) {
             self.extra.extend(notify::alert(self.config.notify, &message));
             self.dirty = true;
         }
@@ -609,10 +681,15 @@ impl App {
     fn tell_view(&mut self) -> Result<()> {
         let area = TermView::area(self.size);
         let tab = self.term.as_ref().map(|t| t.tab);
-        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h, peek: false })
+        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h, peek: self.flow.on() })
     }
 
     fn open(&mut self, pane: PaneId) -> Result<()> {
+        self.flow.moved_to(pane);
+        self.show(pane)
+    }
+
+    fn show(&mut self, pane: PaneId) -> Result<()> {
         match self.world.pane(pane).map(|p| p.tab) {
             Some(tab) => self.open_tab(tab, pane),
             None => Ok(()),
@@ -624,6 +701,9 @@ impl App {
         // Switching between terminals is not a dive.
         if self.term.is_none() {
             self.transition = self.top.card(pane).filter(|_| self.top.alive()).map(Transition::dive);
+        } else if self.flow.on() && self.top.alive() {
+            self.other = std::mem::replace(&mut self.shown, Buffer::new(0, 0));
+            self.transition = Some(Transition::slide());
         }
         self.term = Some(TermView::new(tab));
         self.dirty = true;
@@ -631,7 +711,13 @@ impl App {
         self.tell_view()
     }
 
+    /// To the top screen, by the human's own wish; that also ends FLOW.
     fn close_term(&mut self) -> Result<()> {
+        self.flow.stop();
+        self.leave_term()
+    }
+
+    fn leave_term(&mut self) -> Result<()> {
         if let (Some(mut term), true) = (self.term.take(), self.top.alive()) {
             self.top.update(0.0, &self.world, self.size);
             self.other = Buffer::new(self.size.0, self.size.1);
@@ -657,15 +743,121 @@ impl App {
         self.open(order[(at as i32 + by).rem_euclid(order.len() as i32) as usize])
     }
 
-    fn open_number(&mut self, c: char) -> Result<()> {
-        match self.world.order().get(c as usize - '1' as usize).copied() {
+    /// Another digit of an agent's number. Opens at once if no second digit could follow.
+    fn digit(&mut self, c: char, before: usize) -> Result<()> {
+        let n = before * 10 + c as usize - '0' as usize;
+        let last = self.world.order().len();
+        self.digits = None;
+        self.dirty = true;
+        if n == 0 || n > last {
+            return Ok(());
+        }
+        if n * 10 > last {
+            return self.open_index(n);
+        }
+        self.digits = Some((n, Instant::now()));
+        Ok(())
+    }
+
+    fn open_index(&mut self, n: usize) -> Result<()> {
+        match self.world.order().get(n.wrapping_sub(1)).copied() {
             Some(p) => self.open(p),
             None => Ok(()),
         }
     }
 
+    // ------------------------------------------------------------ FLOW
+
+    /// Does what FLOW has decided.
+    fn follow(&mut self, step: Step) -> Result<()> {
+        match step {
+            Step::Stay => Ok(()),
+            Step::Open(p) => {
+                self.alerts.settle();
+                self.show(p)
+            }
+            Step::Rest if self.term.is_some() => self.leave_term(),
+            Step::Rest => Ok(()),
+        }
+    }
+
+    fn toggle_flow(&mut self) -> Result<()> {
+        self.dirty = true;
+        if self.flow.on() {
+            self.flow.stop();
+            return self.tell_view();
+        }
+        match self.term.as_ref().and(self.current()) {
+            Some(p) => {
+                self.flow.start_with(p);
+                self.tell_view()
+            }
+            None => {
+                let step = self.flow.start(Instant::now(), &self.world);
+                self.follow(step)
+            }
+        }
+    }
+
+    fn flow_next(&mut self) -> Result<()> {
+        let (step, settled) = self.flow.next(Instant::now(), &self.world);
+        if let Some(pane) = settled {
+            self.send(ClientMsg::Seen { pane })?;
+        }
+        self.follow(step)
+    }
+
+    fn find(&mut self) {
+        let mut order = self.flow.queue(&self.world);
+        order.extend(self.world.order());
+        let mut seen = std::collections::HashSet::new();
+        let rows = order.into_iter().filter(|p| seen.insert(*p)).filter_map(|id| {
+            let p = self.world.pane(id)?;
+            let title = p.title.trim_start_matches(|c: char| !c.is_alphanumeric());
+            let place = p.cwd.replace(&*crate::paths::home().to_string_lossy(), "~");
+            let gist = cards::gist(p, self.world.screens.get(&id));
+            let about: Vec<&str> = [gist.as_str(), title, &place].into_iter().filter(|s| !s.is_empty()).collect();
+            Some(Candidate { pane: id, sign: theme::status_sign(p.status), color: theme::status_color(p.status), name: p.name.clone(), about: about.join("  ·  ") })
+        });
+        self.dialog = Some(Dialog::find(rows.collect()));
+    }
+
+    /// Agents that can take an instruction: not in the middle of a question, not gone.
+    fn free(&self, p: &PaneInfo) -> bool {
+        p.kind != Kind::Other && matches!(p.status, Status::Done | Status::Idle)
+    }
+
+    fn mark_all(&mut self) {
+        let all: std::collections::HashSet<PaneId> = self.world.state.panes.iter().filter(|p| self.free(p)).map(|p| p.id).collect();
+        self.top.ops.marks = if self.top.ops.marks == all { Default::default() } else { all };
+    }
+
+    fn mark(&mut self) {
+        if let Some(p) = self.top.selected(&self.world) {
+            if !self.top.ops.marks.remove(&p) {
+                self.top.ops.marks.insert(p);
+            }
+        }
+    }
+
+    fn instruct(&mut self) {
+        let mut panes: Vec<PaneId> = self.top.ops.marks.iter().copied().collect();
+        if panes.is_empty() {
+            panes.extend(self.top.selected(&self.world));
+        }
+        // Text sent to a dialog would answer it.
+        panes.retain(|p| self.world.pane(*p).is_some_and(|p| !matches!(p.status, Status::Blocked | Status::Exited)));
+        panes.sort();
+        if panes.is_empty() {
+            self.toast(tr("nobody here can take an instruction right now", "いま指示を受けられるエージェントがいません"), theme::AMBER);
+        } else {
+            self.dialog = Some(Dialog::instruct(panes));
+        }
+    }
+
     fn next_blocked(&mut self) -> Result<()> {
-        match self.world.next_blocked() {
+        let current = self.term.as_ref().and(self.current());
+        match self.flow.queue(&self.world).into_iter().find(|p| Some(*p) != current) {
             Some(p) => self.open(p),
             None => {
                 self.toast(tr("nobody is waiting for you", "返事を待っているエージェントはいません"), theme::GREEN);
@@ -688,7 +880,7 @@ impl App {
     }
 
     fn help(&self) -> Dialog {
-        Dialog::Help { prefix: self.config.prefix.clone() }
+        Dialog::Help { prefix: self.config.prefix.clone(), next: self.config.next.clone() }
     }
 
     fn rename(&mut self) {
@@ -711,6 +903,7 @@ impl App {
         match a {
             Act::Top => self.close_term(),
             Act::Open(p) => self.open(p),
+            Act::Next => self.flow_next(),
             Act::Send(m) => self.send(m),
             Act::Copy(text) => {
                 self.copied(&text);
@@ -725,8 +918,12 @@ impl App {
 
     fn input(&mut self, i: Input) -> Result<()> {
         let typed = matches!(&i, Input::Paste(_)) || matches!(&i, Input::Key(k) if k.kind != KeyEventKind::Release);
+        let now = Instant::now();
+        if typed && self.dialog.is_some() && self.term.is_none() {
+            self.flow.key(now); // hands are busy
+        }
         if typed && self.dialog.is_none() {
-            let prefix = matches!(&i, Input::Key(k) if (k.code, k.modifiers) == self.prefix);
+            let prefix = matches!(&i, Input::Key(k) if is_key(k, self.prefix));
             if let Some(h) = &mut self.held {
                 h.inputs.push(i);
                 return Ok(());
@@ -736,6 +933,17 @@ impl App {
                 return Ok(());
             }
             self.hush = None;
+            if self.flow.on() && self.term.is_some() && matches!(&i, Input::Key(k) if is_key(k, self.next)) {
+                (self.prefixed, self.digits) = (None, None);
+                return self.flow_next();
+            }
+            // Keys for us are no answers; all others have to pass.
+            let command = prefix || self.prefixed.is_some() || self.digits.is_some();
+            if !command && !self.flow.key(now) {
+                // Never swallow keys without a word.
+                self.toast(tr("typed before the switch — ignored", "切り替え前の打鍵は無視しました"), theme::AMBER);
+                return Ok(());
+            }
         }
         match i {
             Input::Resize(w, h) => {
@@ -773,7 +981,15 @@ impl App {
             let o = d.key(&k);
             return self.outcome(o);
         }
-        let is_prefix = k.code == self.prefix.0 && k.modifiers == self.prefix.1;
+        if let Some((n, _)) = self.digits.take() {
+            match k.code {
+                KeyCode::Char(c @ '0'..='9') if k.modifiers.is_empty() => return self.digit(c, n),
+                KeyCode::Enter => return self.open_index(n),
+                KeyCode::Esc => return Ok(()),
+                _ => self.open_index(n)?,
+            }
+        }
+        let is_prefix = is_key(&k, self.prefix);
         if self.prefixed.take().is_some() {
             return if is_prefix { self.pane_key(&k) } else { self.command(k) };
         }
@@ -797,12 +1013,20 @@ impl App {
         match o {
             Outcome::Stay => {}
             Outcome::Close => self.dialog = None,
+            Outcome::Open(p) => {
+                self.dialog = None;
+                self.open(p)?;
+            }
             Outcome::Do(m) => {
                 self.dialog = None;
                 self.open_spawned = matches!(&m, ClientMsg::Spawn(s) if s.split.is_none());
                 match &m {
                     ClientMsg::Spawn(_) => self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() }),
                     ClientMsg::Kill { pane } => self.ending = Some(*pane),
+                    ClientMsg::Prompt { panes, .. } => {
+                        self.top.ops.marks.clear();
+                        self.toast(tr("sent to {}", "{} 体に送りました").replace("{}", &panes.len().to_string()), theme::GREEN);
+                    }
                     _ => {}
                 }
                 self.conn.send(&m)?;
@@ -837,7 +1061,20 @@ impl App {
                 self.quit = Some(String::new());
                 Ok(())
             }
-            KeyCode::Char(c @ '1'..='9') => self.open_number(c),
+            KeyCode::Char(c @ '1'..='9') => self.digit(c, 0),
+            KeyCode::Char('f') => self.toggle_flow(),
+            KeyCode::Char('u') => {
+                let step = self.flow.back(Instant::now(), &self.world);
+                self.follow(step)
+            }
+            KeyCode::Char('l') if self.flow.on() => {
+                let step = self.flow.later(Instant::now(), &self.world);
+                self.follow(step)
+            }
+            KeyCode::Char('/') => {
+                self.find();
+                Ok(())
+            }
             KeyCode::Char('n') => self.step(1),
             KeyCode::Char('p') => self.step(-1),
             KeyCode::Char('b' | 'a') => self.next_blocked(),
@@ -895,7 +1132,14 @@ impl App {
             KeyCode::Tab | KeyCode::PageDown => self.top.turn_page(1),
             KeyCode::BackTab | KeyCode::PageUp => self.top.turn_page(-1),
             KeyCode::Enter => return self.top.selected(&self.world).map_or(Ok(()), |p| self.open(p)),
-            KeyCode::Char(c @ '1'..='9') => return self.open_number(c),
+            KeyCode::Char(c @ '1'..='9') => return self.digit(c, 0),
+            KeyCode::Char(' ') => return self.toggle_flow(),
+            KeyCode::Char('/') => self.find(),
+            KeyCode::Char('m') => self.mark(),
+            KeyCode::Char('a') => self.mark_all(),
+            KeyCode::Char('i') => self.instruct(),
+            KeyCode::Esc if !self.top.ops.marks.is_empty() => self.top.ops.marks.clear(),
+            KeyCode::Esc => self.flow.stop(),
             KeyCode::Char('n' | 'c') => self.launch(None),
             KeyCode::Char('b') => return self.next_blocked(),
             KeyCode::Char('x') => self.end(),
@@ -935,8 +1179,12 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.dirty = true;
+                self.flow.key(Instant::now()); // hands are busy
                 match self.top.hit(m.column, m.row) {
                     Some(Hit::Pane(p)) => return self.open(p),
+                    Some(Hit::Flow) => return self.toggle_flow(),
+                    Some(Hit::Find) => self.find(),
+                    Some(Hit::Instruct) => self.instruct(),
                     Some(Hit::New) => self.launch(None),
                     Some(Hit::NextBlocked) => return self.next_blocked(),
                     Some(Hit::End) => self.end(),

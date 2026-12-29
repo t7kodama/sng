@@ -15,6 +15,7 @@ pub struct Card<'a> {
     pub screen: Option<&'a Screen>,
     pub activity: Option<&'a Activity>,
     pub selected: bool,
+    pub marked: bool,
     /// 0..1, breathing; stays at 1 when effects are off.
     pub pulse: f32,
     /// Position of the light running around the border, 0..1.
@@ -56,7 +57,7 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
     };
     let inset = if h >= 3 { 2 } else { 0 };
     let room = (w - 2 * inset) as usize;
-    let head = format!(" {} {} ", card.number, status_sign(p.status));
+    let head = format!(" {}{} {} ", if card.marked { "✓ " } else { "" }, card.number, status_sign(p.status));
     let time = if room >= width(&head) + 10 + width(&time) + width(call) { time } else { String::new() };
     let call = if room >= width(&head) + 4 + width(call) { call } else { "" };
     let name = short_name(&p.name, room.saturating_sub(width(&head) + width(&time) + width(call) + 1));
@@ -151,7 +152,7 @@ fn border(b: &mut Buffer, r: Rect, card: &Card, line: Rgb, attrs: u16) {
 }
 
 /// `claude:api` loses its first half before its second: that is what tells agents apart.
-fn short_name(name: &str, max: usize) -> String {
+pub fn short_name(name: &str, max: usize) -> String {
     match name.split_once(':') {
         Some((_, place)) if width(name) > max && !place.is_empty() => fit(place, max),
         _ => fit(name, max),
@@ -228,6 +229,19 @@ fn question<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
     } else {
         v
     }
+}
+
+/// What a waiting agent wants, in one line: in its own words if it told us, else as far as
+/// its screen shows.
+pub fn gist(info: &PaneInfo, screen: Option<&Screen>) -> String {
+    if !info.gist.is_empty() {
+        return info.gist.clone();
+    }
+    let Some(s) = screen else { return String::new() };
+    let lines = if info.status == Status::Blocked { question(s, 3, &info.kind) } else { latest(s, 1, &info.kind) };
+    let words = |r: &Row| string(r).split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines: Vec<String> = lines.into_iter().map(words).filter(|l| !l.starts_with(['❯', '›']) && !l.is_empty()).collect();
+    lines.join(" · ").trim_start_matches(['●', '•', ' ']).chars().take(200).collect()
 }
 
 fn screen_line(b: &mut Buffer, x: i32, y: i32, w: usize, row: &Row, shade: f32) {
