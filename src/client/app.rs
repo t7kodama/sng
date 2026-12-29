@@ -93,7 +93,7 @@ struct App {
     digits: Option<(usize, Instant)>,
     late: Option<Late>,
     /// A letter that is either a choice or the beginning of a sentence.
-    doubt: Option<(Instant, KeyEvent)>,
+    doubt: Option<(Instant, PaneId, KeyEvent)>,
     /// The last time the key for the next one came.
     nexted: Option<Instant>,
     /// The frame that shows FLOW's last change is on its way to the terminal.
@@ -917,7 +917,8 @@ impl App {
     /// Nothing followed: the letter was a choice.
     fn settle_doubt(&mut self) -> Result<()> {
         match self.doubt.take() {
-            Some((_, k)) if self.flow.key(Instant::now(), Key::of(&k), &self.world) => self.key(k),
+            // Unless that pane is gone.
+            Some((_, pane, k)) if self.current() == Some(pane) && self.flow.key(Instant::now(), Key::of(&k), &self.world) => self.key(k),
             _ => Ok(()),
         }
     }
@@ -1086,14 +1087,6 @@ impl App {
                     _ => {}
                 }
             }
-            if let (true, Some(_), Input::Key(k)) = (self.flow.on(), &self.term, &i) {
-                if is_key(k, self.next) {
-                    (self.prefixed, self.digits) = (None, None);
-                    // Holding the key down must not run past everyone.
-                    let held = self.nexted.replace(now).is_some_and(|t| now.duration_since(t) < REPEAT);
-                    return if held || k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
-                }
-            }
             if self.doubt.is_some() {
                 if matches!(key, Key::Text(_)) && !command {
                     self.doubt = None;
@@ -1103,9 +1096,17 @@ impl App {
                 }
                 self.settle_doubt()?;
             }
-            if let (Input::Key(k), false) = (&i, command) {
+            if let (true, Some(_), Input::Key(k)) = (self.flow.on(), &self.term, &i) {
+                if is_key(k, self.next) {
+                    (self.prefixed, self.digits) = (None, None);
+                    // Holding the key down must not run past everyone.
+                    let held = self.nexted.replace(now).is_some_and(|t| now.duration_since(t) < REPEAT);
+                    return if held || k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
+                }
+            }
+            if let (Input::Key(k), Some(pane), false) = (&i, self.current(), command) {
                 if self.flow.is_doubtful(now, key, &self.world) {
-                    self.doubt = Some((now, *k));
+                    self.doubt = Some((now, pane, *k));
                     return Ok(());
                 }
             }
@@ -1341,6 +1342,7 @@ impl App {
         let ours = match m.kind {
             // To an application that follows the mouse, a click can be an answer.
             MouseEventKind::Down(_) => {
+                self.settle_doubt()?;
                 self.stray_click = !self.flow.key(now, Key::Other, &self.world);
                 if self.stray_click {
                     self.ignored();

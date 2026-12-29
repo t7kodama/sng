@@ -357,6 +357,32 @@ fn a_sentence_typed_blindly_approves_nothing() {
 }
 
 #[test]
+fn a_letter_stays_with_the_agent_it_was_typed_for() {
+    let c = Crew::new("off", "");
+    for name in ["ann", "bob", "cid"] {
+        c.add(name, &[]);
+    }
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 3");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    read(&t, "bob");
+    t.keys("y");
+    t.keys(NEXT);
+    read(&t, "cid");
+    t.keys("2\r");
+    t.keys(&format!("{PREFIX}u"));
+    wait_flow(&t, "bob");
+    t.keys("\r");
+    let start = Instant::now();
+    while c.told().len() < 3 && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.told(), ["ann|1|1", "cid|1|2", "bob|1|y"]);
+}
+
+#[test]
 fn a_choice_by_letter_arrives_at_once() {
     let c = Crew::new("off", "");
     c.add("ann", &[]);

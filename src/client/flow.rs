@@ -151,6 +151,11 @@ fn asks(world: &World, p: &PaneInfo) -> bool {
     p.status == Status::Blocked || shows(world, p) == Some(Status::Blocked)
 }
 
+/// The pane that gets the keys while this one is on screen: maybe a neighbor in a split.
+fn target(world: &World, p: &PaneInfo) -> PaneId {
+    world.tab(p.tab).map_or(p.id, |t| t.zoom.unwrap_or(t.focus))
+}
+
 pub fn is_waiting(s: Status) -> bool {
     matches!(s, Status::Blocked | Status::Done)
 }
@@ -260,7 +265,7 @@ impl Flow {
         let gap = |t: Instant| now.saturating_duration_since(t);
         let before = gap(moved) < took || self.dropped.is_some_and(|d| gap(d.0) < took + LONG_PAUSE);
         // The first thing a dialog gets is a choice, not a sentence.
-        let astray = !self.texts && self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        let astray = !self.texts && self.at_question(world);
         self.texts |= astray;
         if before || astray {
             return self.drop_key(now, Key::Text(chars.max(LONG_RUN)));
@@ -268,10 +273,15 @@ impl Flow {
         true
     }
 
+    /// Whether keys go to a question right now, and not to a neighbor in a split.
+    fn at_question(&self, world: &World) -> bool {
+        self.current.and_then(|c| world.pane(c)).is_some_and(|p| target(world, p) == p.id && asks(world, p))
+    }
+
     /// Whether a sentence is being typed at a dialog that came up by itself. Dialogs are
     /// answered with a key or two; the Enter at the end of a sentence would approve.
     fn is_astray(&mut self, k: Key, world: &World) -> bool {
-        let asked = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        let asked = self.at_question(world);
         if self.moved.is_none() || self.texts || !asked {
             return false;
         }
@@ -286,7 +296,7 @@ impl Flow {
     /// Whether a letter should be kept back for a moment: the first one for a dialog that
     /// came up by itself is either a choice or the beginning of a sentence.
     pub fn is_doubtful(&self, now: Instant, k: Key, world: &World) -> bool {
-        let asked = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        let asked = self.at_question(world);
         let first = self.moved.is_some() && !self.texts && self.letters == 0;
         self.on && k == Key::Text(1) && first && asked && !self.early(now) && !self.same_run(now, k)
     }
@@ -313,15 +323,13 @@ impl Flow {
         }
         (self.last_key, self.typed, self.dropped) = (Some(now), Some(now), None);
         let Some(p) = self.current.and_then(|c| world.pane(c)) else { return true };
-        // In a split, the keys may go to a neighbor.
-        let target = world.tab(p.tab).map_or(p.id, |t| t.zoom.unwrap_or(t.focus));
-        if target != p.id {
+        if target(world, p) != p.id {
             self.next_door = Some(now);
             return true;
         }
         self.next_door = None;
         let choice = asks(world, p);
-        let draft = self.drafts.entry(target).or_default();
+        let draft = self.drafts.entry(p.id).or_default();
         match k {
             _ if choice => {}
             Key::Text(n) => *draft = Draft { count: draft.count + n, typed: true },
@@ -863,6 +871,21 @@ mod tests {
         s.answer(2);
         s.wait(2000);
         assert!(!doubt(&s, Key::Text(1)), "not a dialog");
+    }
+
+    #[test]
+    fn a_command_for_the_shell_next_door_is_no_answer_at_all() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5), (Shell, 5)]);
+        s.world.state.tabs.pop();
+        s.world.state.panes[2].tab = 101;
+        s.world.state.tabs[1].root = Node::Split { dir: crate::layout::Dir::Right, ratio: 0.5, a: Box::new(Node::Leaf(2)), b: Box::new(Node::Leaf(3)) };
+        s.flow.start(s.now, &s.world);
+        assert_eq!(s.answer(1), Step::Open(2));
+        s.world.state.tabs[1].focus = 3;
+        s.wait(2000);
+        assert!(!s.flow.is_doubtful(s.now, Key::Text(1), &s.world));
+        assert!((0..9).all(|_| s.press(Key::Text(1))) && s.key());
+        assert!(s.flow.commit(s.now, 1, &s.world));
     }
 
     #[test]
