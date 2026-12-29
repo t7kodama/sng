@@ -305,7 +305,7 @@ fn typing_on_after_an_exit_does_not_reach_the_neighbor() {
     t.keys(&format!("{PREFIX}%"));
     t.wait_text("Shell");
     t.keys("3");
-    t.wait("the shell", |l| l.iter().any(|x| x.chars().skip(51).collect::<String>().starts_with(['$', '#'])));
+    t.wait("the shell", |l| l.iter().any(|x| x.chars().skip(51).collect::<String>().contains(['$', '#'])));
     type_slowly(&t, "exit\rrm precious\r");
     std::thread::sleep(Duration::from_millis(200));
     assert!(!t.screen().iter().any(|l| l.contains("precious")), "{:#?}", t.screen());

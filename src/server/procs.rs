@@ -74,8 +74,8 @@ pub fn kind_of_command(argv: &[String]) -> Option<Kind> {
     match program.as_str() {
         "claude" => Some(Kind::Claude),
         "codex" => Some(Kind::Codex),
-        // Agents installed through npm run as a script of these.
-        "node" | "bun" | "deno" => {
+        // Installed through npm, or started by a wrapper, agents are scripts of these.
+        "node" | "bun" | "deno" | "sh" | "bash" | "zsh" | "dash" => {
             let script = argv[1..].iter().find(|a| !a.starts_with('-'))?.replace('\\', "/");
             if stem(&script) == "claude" || script.contains("@anthropic-ai/claude-code/") {
                 Some(Kind::Claude)
@@ -112,12 +112,15 @@ mod tests {
         assert_eq!(kind(&["node", "/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js"]), Some(Kind::Claude));
         assert_eq!(kind(&["node", "/usr/bin/codex", "resume"]), Some(Kind::Codex));
         assert_eq!(kind(&["codex.exe"]), Some(Kind::Codex));
+        assert_eq!(kind(&["/bin/sh", "/usr/local/bin/claude", "--resume"]), Some(Kind::Claude), "a wrapper script");
     }
 
     #[test]
     fn mentioning_an_agent_is_not_running_it() {
         assert_eq!(kind(&["vim", "claude"]), None);
         assert_eq!(kind(&["bash", "-c", "echo claude"]), None);
+        assert_eq!(kind(&["bash", "-c", "cd claude"]), None);
+        assert_eq!(kind(&["bash", "/home/me/claude/build.sh"]), None);
         assert_eq!(kind(&["grep", "-r", "codex", "/home/me/claude"]), None);
         assert_eq!(kind(&[]), None);
     }

@@ -280,9 +280,8 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
     for i in 0..answers {
         let start = Instant::now();
         let now = loop {
-            let now = asked(&t.screen());
-            if now.is_some() && now != last {
-                break now.unwrap();
+            if let Some(now) = asked(&t.screen()).filter(|n| Some(n) != last.as_ref()) {
+                break now;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "stuck after {i} answers:\n{}", t.screen().join("\n"));
             std::thread::sleep(Duration::from_millis(5));

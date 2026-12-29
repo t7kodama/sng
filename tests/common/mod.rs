@@ -4,7 +4,9 @@ pub mod terminal;
 use sng::proto::*;
 use sng::transport::{self, Stream};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
