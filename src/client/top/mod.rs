@@ -1,13 +1,23 @@
 //! The top screen.
 pub mod cards;
+pub mod flow;
+pub mod hole;
+pub mod hud;
 pub mod layout;
+pub mod scene;
+pub mod sky;
 
 use super::theme::{self, rgb, Rgb};
 use super::world::World;
 use crate::config::Fx;
 use crate::gfx::buffer::{width, Buffer, Style};
+use crate::gfx::color::mix;
+use crate::gfx::font;
+use crate::gfx::pixels::{blend, tone};
 use crate::layout::{Rect, Toward};
 use crate::proto::*;
+use scene::Scene;
+use std::collections::HashMap;
 
 /// Something on the top screen that reacts to a click.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,8 +33,10 @@ pub enum Hit {
 }
 
 const GROUND: Rgb = (3, 4, 10);
-const HEADER: u16 = 2;
+pub const HEADER: u16 = 2;
 const FOOTER: u16 = 1;
+/// How long a card takes to unfold.
+const UNFOLD: f32 = 0.45;
 
 pub struct Top {
     fx: Fx,
@@ -32,14 +44,37 @@ pub struct Top {
     page: usize,
     pages: usize,
     size: (u16, u16),
+    /// Where the cards belong.
     cards: Vec<(PaneId, usize, Rect)>,
+    /// Where they are on their way there.
+    moving: HashMap<PaneId, Moving>,
     zones: Vec<(Rect, Hit)>,
     time: f32,
+    scene: Scene,
+}
+
+struct Moving {
+    at: [f32; 4],
+    /// Seconds since it began to unfold; negative while it waits.
+    age: f32,
+    /// A colored flash after something happened to it.
+    flash: (f32, Rgb),
+}
+
+impl Moving {
+    fn rect(&self) -> Rect {
+        let [x, y, w, h] = self.at.map(|v| v.round().max(0.0) as u16);
+        Rect { x, y, w, h }
+    }
+}
+
+fn floats(r: Rect) -> [f32; 4] {
+    [r.x as f32, r.y as f32, r.w as f32, r.h as f32]
 }
 
 impl Top {
     pub fn new(fx: Fx) -> Top {
-        Top { fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), zones: Vec::new(), time: 0.0 }
+        Top { fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new() }
     }
 
     pub fn fx(&self) -> Fx {
@@ -55,12 +90,83 @@ impl Top {
         self.fx != Fx::Off
     }
 
-    pub fn event(&mut self, _pane: PaneId, _event: &Event, _world: &World) {}
+    /// Plays the opening. The screen can be used all the while.
+    pub fn begin(&mut self) {
+        if self.alive() {
+            self.scene.intro = Some(0.0);
+        }
+    }
+
+    pub fn skip_intro(&mut self) {
+        self.scene.intro = None;
+        for m in self.moving.values_mut() {
+            m.age = m.age.max(0.0);
+        }
+    }
+
+    pub fn event(&mut self, pane: PaneId, event: &Event, world: &World) {
+        let text = match event {
+            Event::Closed => world.screens.get(&pane).map(|s| s.text()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if self.alive() {
+            self.scene.event(event, self.card(pane), world.pane(pane), &text);
+        }
+        let color = match event {
+            Event::Blocked => theme::RED,
+            Event::Done => theme::GREEN,
+            Event::Prompted => theme::WHITE,
+            _ => return,
+        };
+        if let Some(m) = self.moving.get_mut(&pane) {
+            m.flash = (1.0, color);
+        }
+    }
 
     pub fn update(&mut self, dt: f32, world: &World, size: (u16, u16)) {
         self.time += dt;
+        let resized = size != self.size;
         self.size = size;
         self.place(world);
+        let mut newborn = Vec::new();
+        for (i, (id, _, r)) in self.cards.iter().enumerate() {
+            let m = self.moving.entry(*id).or_insert_with(|| {
+                newborn.push((*id, i, *r));
+                Moving { at: floats(*r), age: 0.0, flash: (0.0, theme::WHITE) }
+            });
+            m.age += dt;
+            m.flash.0 = (m.flash.0 - dt * 1.4).max(0.0);
+            let pull = if resized || !(self.fx != Fx::Off) { 1.0 } else { 1.0 - (-dt * 9.0).exp() };
+            for (at, to) in m.at.iter_mut().zip(floats(*r)) {
+                *at += (to - *at) * pull;
+                if (to - *at).abs() < 0.3 {
+                    *at = to;
+                }
+            }
+        }
+        let cards = &self.cards;
+        self.moving.retain(|id, _| cards.iter().any(|c| c.0 == *id));
+        if !self.alive() {
+            return;
+        }
+        for (id, i, r) in newborn {
+            let wait = match self.scene.intro {
+                // One after the other, once the name has burned in.
+                Some(t) => (scene::INTRO - 1.3 - t).max(0.0) + i as f32 * 0.07,
+                // The first look at agents that were there before us needs no birth.
+                None if self.time <= dt => -UNFOLD,
+                None => self.scene.born(r),
+            };
+            if let Some(m) = self.moving.get_mut(&id) {
+                m.age = -wait;
+            }
+        }
+        let now = self.positions();
+        self.scene.update(dt, self.fx, world, &now, size);
+    }
+
+    fn positions(&self) -> Vec<(PaneId, Rect)> {
+        self.cards.iter().filter_map(|c| self.moving.get(&c.0).filter(|m| m.age >= 0.0).map(|m| (c.0, m.rect()))).collect()
     }
 
     fn place(&mut self, world: &World) {
@@ -118,7 +224,7 @@ impl Top {
 
     /// Where a pane's card is right now.
     pub fn card(&self, id: PaneId) -> Option<Rect> {
-        self.cards.iter().find(|c| c.0 == id).map(|c| c.2)
+        self.moving.get(&id).map(|m| m.rect())
     }
 
     pub fn hit(&self, x: u16, y: u16) -> Option<Hit> {
@@ -129,33 +235,152 @@ impl Top {
     pub fn draw(&mut self, world: &World, b: &mut Buffer) {
         self.zones.clear();
         b.fill(Style { bg: rgb(GROUND), ..Style::default() });
-        let selected = self.selected(world);
-        let age = world.at.elapsed().as_millis() as u64;
-        for (id, number, r) in &self.cards {
-            let Some(info) = world.pane(*id) else { continue };
-            let card = cards::Card {
-                number: *number,
-                info,
-                since_ms: info.since_ms + age,
-                screen: world.screens.get(id),
-                activity: world.activity.get(id),
-                selected: selected == Some(*id),
-                pulse: 1.0,
-                comet: None,
-            };
-            cards::draw(b, *r, &card, &|_, _| GROUND);
+        if self.alive() {
+            let now = self.positions();
+            self.scene.draw(self.fx, world, &now, b);
+            self.instruments(world, b);
+        }
+        for i in 0..self.cards.len() {
+            self.draw_card(i, world, b);
         }
         if world.state.panes.is_empty() {
-            let s = "no agents yet — press n to wake the first one";
-            b.text_over((b.w as i32 - width(s) as i32) / 2, b.h as i32 / 2, s, rgb(theme::WHITE), attr::BOLD);
+            let s = " no agents yet — press n to wake the first one ";
+            let y = if self.alive() { b.h as i32 * 4 / 5 } else { b.h as i32 / 2 };
+            b.text_over((b.w as i32 - width(s) as i32) / 2, y, s, rgb(theme::WHITE), attr::BOLD);
         }
         self.header(world, b);
         self.footer(world, b);
     }
 
+    fn draw_card(&mut self, i: usize, world: &World, b: &mut Buffer) {
+        let (id, number, _) = self.cards[i];
+        let (Some(info), Some(m)) = (world.pane(id), self.moving.get(&id)) else { return };
+        if m.age < 0.0 {
+            return;
+        }
+        let r = m.rect();
+        let r = Rect { w: r.w.min(b.w.saturating_sub(r.x)), h: r.h.min(b.h.saturating_sub(r.y)), ..r };
+        let alive = self.alive();
+        let blocked = info.status == Status::Blocked;
+        let busy = info.status == Status::Working || (info.status == Status::Shell && world.rate(id) > 20.0);
+        let (flash, flash_color) = m.flash;
+        // Dark glass: the light behind shines through a little.
+        let mut ground = vec![GROUND; r.w as usize * r.h as usize];
+        let mut saved = Vec::new();
+        if alive {
+            let p = &self.scene.pixels;
+            for y in 0..r.h {
+                for x in 0..r.w {
+                    let (px, py) = ((r.x + x) as i32, (r.y + y) as i32 * 2);
+                    let behind = tone(blend(p.get(px, py), p.get(px, py + 1), 0.5));
+                    let g = mix((5, 8, 18), behind, 0.13);
+                    ground[y as usize * r.w as usize + x as usize] = mix(g, flash_color, flash * flash * 0.35);
+                    if m.age < UNFOLD {
+                        saved.push(b.get(r.x + x, r.y + y).clone());
+                    }
+                }
+            }
+        }
+        let card = cards::Card {
+            number,
+            info,
+            since_ms: info.since_ms + world.at.elapsed().as_millis() as u64,
+            screen: world.screens.get(&id),
+            activity: world.activity.get(&id),
+            selected: self.selected(world) == Some(id),
+            pulse: if !alive { 1.0 } else if blocked { 0.5 + 0.5 * (self.time * 5.5).sin() } else { flash },
+            comet: (alive && busy).then(|| self.time * 0.30 + id as f32 * 0.137),
+        };
+        cards::draw(b, r, &card, &|x, y| ground[(y - r.y) as usize * r.w as usize + (x - r.x) as usize]);
+
+        if m.age < UNFOLD && !saved.is_empty() {
+            // Opens from its middle line, its characters still settling.
+            let open = (m.age / UNFOLD).powf(0.6) * r.h as f32 / 2.0 + 0.5;
+            let noise = 1.0 - m.age / UNFOLD;
+            let color = rgb(theme::status_color(info.status));
+            for y in 0..r.h {
+                let off = (y as f32 + 0.5 - r.h as f32 / 2.0).abs();
+                for x in 0..r.w {
+                    let (cx, cy) = ((r.x + x) as i32, (r.y + y) as i32);
+                    if off > open {
+                        b.set(cx, cy, saved[y as usize * r.w as usize + x as usize].clone());
+                    } else if off > open - 1.0 || self.scene.rng.unit() < noise * 0.5 {
+                        let g = sky::random_glyph(&mut self.scene.rng);
+                        b.text_over(cx, cy, g.encode_utf8(&mut [0; 4]), color, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The gauges in the free space above and below the core.
+    fn instruments(&mut self, world: &World, b: &mut Buffer) {
+        let Some(hole) = &self.scene.hole else { return };
+        if self.scene.intro.is_some() {
+            return;
+        }
+        let (cx, cy, shadow) = (hole.cx, hole.cy, hole.shadow());
+        let screen = b.w;
+        let free = |y0: u16, y1: u16| {
+            let mut span = (1, screen.saturating_sub(1));
+            for (_, _, r) in self.cards.iter().filter(|c| c.2.y < y1 && c.2.y + c.2.h > y0) {
+                if ((r.x + r.w / 2) as f32) <= cx {
+                    span.0 = span.0.max(r.x + r.w + 2);
+                } else {
+                    span.1 = span.1.min(r.x.saturating_sub(2));
+                }
+            }
+            span
+        };
+        // Symmetric around the core.
+        let centered = |(x0, x1): (u16, u16), max: u16| {
+            let half = (cx as u16).saturating_sub(x0).min(x1.saturating_sub(cx as u16)).min(max / 2);
+            (cx as u16 - half, half * 2)
+        };
+
+        let top_rows = ((cy - shadow * 2.0) / 2.0) as i32 - HEADER as i32;
+        let text = format!("{:.1}%", self.scene.hud.index);
+        let (x, w) = centered(free(HEADER, HEADER + 6), 44);
+        if top_rows >= 5 && w as usize >= font::width(&text) + 2 {
+            let label = "SINGULARITY INDEX";
+            b.text_over(x as i32 + (w as i32 - label.len() as i32) / 2, HEADER as i32, label, rgb(theme::SLATE), 0);
+            let gx = cx as i32 - font::width(&text) as i32 / 2;
+            digits(b, gx, HEADER as i32 + 1, &text);
+        }
+
+        let y0 = ((cy + shadow * 1.75) / 2.0) as u16 + 1;
+        let y1 = b.h.saturating_sub(FOOTER + 1);
+        let rows = y1.saturating_sub(y0);
+        let (x, w) = centered(free(y0, y1), 64);
+        if rows >= 3 && w >= 24 && !world.state.panes.is_empty() {
+            let bars = if rows >= 8 { 3 } else { rows.saturating_sub(3).min(2) };
+            let log = (rows - bars - (bars > 0) as u16).min(8);
+            let calm = self.fx < Fx::High;
+            self.scene.hud.draw_total(b, Rect { x, y: y1 - bars, w, h: bars });
+            let mut rng = self.scene.rng.clone();
+            self.scene.hud.draw_log(b, Rect { x, y: y1 - bars - (bars > 0) as u16 - log, w, h: log }, &mut rng, calm);
+        }
+    }
+
     fn header(&mut self, world: &World, b: &mut Buffer) {
         let blocked = world.count(Status::Blocked);
-        let mut x = b.text_over(1, 0, "◉ SINGULARITY", rgb(theme::CYAN), attr::BOLD) + 4;
+        let mut logo = "◉ SINGULARITY".to_string();
+        // Now and then the name slips.
+        let slip = (self.time * 0.21).fract();
+        if self.fx >= Fx::High && slip < 0.035 {
+            let mut rng = self.scene.rng.clone();
+            logo = logo.chars().map(|c| if c != ' ' && rng.unit() < 0.35 { sky::random_glyph(&mut rng) } else { c }).collect();
+        }
+        let mut x = b.text_over(1, 0, &logo, rgb(theme::CYAN), attr::BOLD) + 4;
+        if self.alive() && b.h > 6 {
+            // A light sweeping along below.
+            for i in 0..b.w {
+                let at = i as f32 / b.w.max(1) as f32;
+                let near = 1.0 - ((at - (self.time * 0.13).fract()).rem_euclid(1.0) * 5.0).min(1.0);
+                let c = mix((18, 30, 52), theme::CYAN, near.powi(3) * 0.8);
+                b.text_over(i as i32, 1, "─", rgb(c), 0);
+            }
+        }
         let facts = [
             (format!("AGENTS {}", world.state.panes.len()), theme::WHITE),
             (format!("ACTIVE {}", world.count(Status::Working)), theme::CYAN),
@@ -199,6 +424,26 @@ impl Top {
             x += b.text_over(x, y as i32, &format!(" {rest}"), rgb(theme::SLATE), 0);
             self.zones.push((Rect { x: start as u16, y, w: (x - start) as u16, h: 1 }, hit));
             x += 3;
+        }
+    }
+}
+
+/// Large digits made of half blocks, laid over whatever is there.
+fn digits(b: &mut Buffer, x: i32, y: i32, text: &str) {
+    let mut p = crate::gfx::pixels::Pixels::default();
+    p.resize(font::width(text), font::HEIGHT + 1);
+    font::draw(&mut p, 0, 0, 1, text, |_, _, _| [1.0; 3]);
+    for cy in 0..(p.h / 2) as i32 {
+        for cx in 0..p.w as i32 {
+            let (up, down) = (p.get(cx, cy * 2)[0] > 0.0, p.get(cx, cy * 2 + 1)[0] > 0.0);
+            let s = match (up, down) {
+                (true, true) => "█",
+                (true, false) => "▀",
+                (false, true) => "▄",
+                _ => continue,
+            };
+            let c = mix(theme::CYAN, theme::WHITE, 0.75 - cy as f32 * 0.22);
+            b.text_over(x + cx, y + cy, s, rgb(c), 0);
         }
     }
 }

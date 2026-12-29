@@ -162,9 +162,11 @@ fn short_name(name: &str, max: usize) -> String {
 fn wave(b: &mut Buffer, x: i32, y: i32, w: usize, rows: i32, card: &Card, color: Rgb) {
     let Some(a) = card.activity else { return };
     let n = a.bars.len();
+    // Relative to what this agent usually does, so that every graph has a shape.
+    let peak = a.bars.iter().copied().fold(30.0, f32::max);
     for i in 0..w.min(n) {
         let v = a.bars[n - w.min(n) + i];
-        let level = level(v) * rows as f32;
+        let level = (0.55 * v / peak + 0.45 * level(v)).min(1.0) * rows as f32;
         let fresh = i as f32 / w as f32;
         for row in 0..rows {
             let part = (level - row as f32).clamp(0.0, 1.0);

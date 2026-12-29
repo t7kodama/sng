@@ -106,6 +106,9 @@ pub fn run(config: Config) -> Result<()> {
     };
     app.conn.send(&ClientMsg::Attach)?;
     app.tell_view()?;
+    if app.config.intro {
+        app.top.begin();
+    }
     app.run(rx, frames)?;
     drop(guard);
     match app.quit {
@@ -548,6 +551,7 @@ impl App {
             }
             Input::Key(k) if k.kind != KeyEventKind::Release => {
                 self.dirty = true;
+                self.top.skip_intro();
                 self.key(k)?;
             }
             Input::Key(_) => {}

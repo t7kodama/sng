@@ -98,8 +98,12 @@ impl World {
             a.clock += dt;
             while a.clock >= BEAT * 0.999 {
                 a.clock -= BEAT;
+                // Beats arrive about as often as we tick; do not show a gap where one was
+                // merely a little late.
+                let last = a.bars.back().copied().unwrap_or(0.0);
+                let shown = if a.current == 0.0 { last * 0.55 } else { a.current };
                 a.bars.pop_front();
-                a.bars.push_back(a.current);
+                a.bars.push_back(if shown < 1.0 { 0.0 } else { shown });
                 // Rises within a beat or two, fades over about a second.
                 let now = a.current / BEAT;
                 a.rate += (now - a.rate) * if now > a.rate { 0.5 } else { 0.12 };
