@@ -1,0 +1,130 @@
+//! Which agent runs inside a pane, and what its process tree costs.
+
+use crate::proto::{Kind, PaneId};
+use std::collections::HashMap;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    /// The agent running in the tree, if any.
+    pub kind: Option<Kind>,
+    pub processes: usize,
+    /// Percent of one core.
+    pub cpu: f32,
+    pub mem: u64,
+}
+
+pub struct Scanner {
+    sys: System,
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Scanner { sys: System::new() }
+    }
+}
+
+impl Scanner {
+    /// Looks at the process trees below the given roots.
+    pub fn scan(&mut self, roots: &[(PaneId, u32)]) -> HashMap<PaneId, Usage> {
+        let what = ProcessRefreshKind::nothing().with_cpu().with_memory().with_cmd(UpdateKind::OnlyIfNotSet).without_tasks();
+        self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+        let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        for (pid, p) in self.sys.processes() {
+            if let Some(parent) = p.parent() {
+                children.entry(parent).or_default().push(*pid);
+            }
+        }
+        roots
+            .iter()
+            .map(|&(id, root)| {
+                let mut usage = Usage::default();
+                let mut todo = vec![Pid::from_u32(root)];
+                while let Some(pid) = todo.pop() {
+                    let Some(p) = self.sys.process(pid) else { continue };
+                    usage.processes += 1;
+                    usage.cpu += p.cpu_usage();
+                    usage.mem += p.memory();
+                    if usage.kind.is_none() {
+                        let argv: Vec<String> = p.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+                        usage.kind = kind_of_command(&argv).or_else(|| kind_of_command(&[p.name().to_string_lossy().into_owned()]));
+                    }
+                    // Process ids can be reused, so guard against cycles by size.
+                    if usage.processes < 10_000 {
+                        todo.extend(children.get(&pid).into_iter().flatten());
+                    }
+                }
+                (id, usage)
+            })
+            .collect()
+    }
+}
+
+/// The agent a command line starts.
+pub fn kind_of_command(argv: &[String]) -> Option<Kind> {
+    let program = stem(argv.first()?);
+    match program.as_str() {
+        "claude" => Some(Kind::Claude),
+        "codex" => Some(Kind::Codex),
+        // Agents installed through npm run as a script of these.
+        "node" | "bun" | "deno" => {
+            let script = argv[1..].iter().find(|a| !a.starts_with('-'))?.replace('\\', "/");
+            if stem(&script) == "claude" || script.contains("@anthropic-ai/claude-code/") {
+                Some(Kind::Claude)
+            } else if stem(&script) == "codex" || script.contains("@openai/codex/") {
+                Some(Kind::Codex)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// File name without directories (of either platform) and executable extensions.
+fn stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    [".exe", ".cmd", ".bat", ".ps1", ".js", ".mjs"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(&name).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Kind;
+
+    fn kind(argv: &[&str]) -> Option<Kind> {
+        kind_of_command(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn agents_are_recognized_by_command() {
+        assert_eq!(kind(&["claude"]), Some(Kind::Claude));
+        assert_eq!(kind(&["/usr/local/bin/claude", "--resume"]), Some(Kind::Claude));
+        assert_eq!(kind(&["C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd"]), Some(Kind::Claude));
+        assert_eq!(kind(&["node", "/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js"]), Some(Kind::Claude));
+        assert_eq!(kind(&["node", "/usr/bin/codex", "resume"]), Some(Kind::Codex));
+        assert_eq!(kind(&["codex.exe"]), Some(Kind::Codex));
+    }
+
+    #[test]
+    fn mentioning_an_agent_is_not_running_it() {
+        assert_eq!(kind(&["vim", "claude"]), None);
+        assert_eq!(kind(&["bash", "-c", "echo claude"]), None);
+        assert_eq!(kind(&["grep", "-r", "codex", "/home/me/claude"]), None);
+        assert_eq!(kind(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendants_are_found() {
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 5; true"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut s = Scanner::default();
+        let usage = s.scan(&[(1, child.id())]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(usage[&1].kind, None);
+        assert!(usage[&1].processes >= 2, "the shell and its sleep");
+        assert!(usage[&1].mem > 0);
+    }
+}

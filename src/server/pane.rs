@@ -1,0 +1,278 @@
+//! A process in a pseudo terminal, with its screen.
+
+use super::emulator::Emulator;
+use anyhow::{anyhow, Result};
+use parking_lot::{Mutex, MutexGuard};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct Launch {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub cols: u16,
+    pub rows: u16,
+    pub scrollback: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Signal {
+    /// The screen, title or a query changed.
+    Output,
+    Exited(i32),
+}
+
+pub struct Pane {
+    emulator: Arc<Mutex<Emulator>>,
+    input: mpsc::Sender<Vec<u8>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    pid: Option<u32>,
+    exited: Arc<AtomicBool>,
+}
+
+/// What an outer terminal, multiplexer or agent left in the environment. Children live in
+/// our terminal, so letting these through would lie to them.
+const FOREIGN_ENV: &[&str] = &[
+    "TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TERMINFO", "TMUX", "TMUX_PANE", "STY", "ZELLIJ", "ZELLIJ_SESSION_NAME",
+    "ZELLIJ_PANE_ID", "WT_SESSION", "WT_PROFILE_ID", "VTE_VERSION", "WINDOWID", "LINES", "COLUMNS", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
+];
+const FOREIGN_PREFIXES: &[&str] = &["KITTY_", "WEZTERM_", "GHOSTTY_", "ITERM_", "ALACRITTY_", "KONSOLE_", "HERDR_"];
+
+fn size(cols: u16, rows: u16) -> PtySize {
+    PtySize { cols: cols.max(2), rows: rows.max(1), pixel_width: 0, pixel_height: 0 }
+}
+
+impl Pane {
+    /// Starts a process. `on_signal` is called from background threads.
+    pub fn spawn(launch: &Launch, on_signal: impl Fn(Signal) + Send + Sync + 'static) -> Result<Pane> {
+        let program = launch.argv.first().ok_or_else(|| anyhow!("empty command"))?;
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(&launch.argv[1..]);
+        cmd.cwd(&launch.cwd);
+        if !launch.env.is_empty() {
+            cmd.env_clear();
+            for (k, v) in &launch.env {
+                cmd.env(k, v);
+            }
+        }
+        for k in FOREIGN_ENV {
+            cmd.env_remove(k);
+        }
+        let foreign: Vec<String> = cmd.iter_full_env_as_str().map(|(k, _)| k.to_string()).filter(|k| FOREIGN_PREFIXES.iter().any(|p| k.starts_with(p))).collect();
+        for k in foreign {
+            cmd.env_remove(k);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "sng");
+
+        let pair = native_pty_system().openpty(size(launch.cols, launch.rows))?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| anyhow!("{program}: {e:#}"))?;
+        drop(pair.slave);
+
+        let emulator = Arc::new(Mutex::new(Emulator::new(launch.cols, launch.rows, launch.scrollback)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let on_signal = Arc::new(on_signal);
+        let (input, queue) = mpsc::channel::<Vec<u8>>();
+
+        let mut writer = pair.master.take_writer()?;
+        thread::Builder::new().name("pty-write".into()).spawn(move || {
+            for data in queue {
+                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        })?;
+
+        let mut reader = pair.master.try_clone_reader()?;
+        let drained = {
+            let (emulator, input, on_signal) = (emulator.clone(), input.clone(), on_signal.clone());
+            let (done, drained) = mpsc::channel::<()>();
+            thread::Builder::new().name("pty-read".into()).spawn(move || {
+                let _done = done; // hangs up when the output ends
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                        Ok(n) => {
+                            let replies = {
+                                let mut e = emulator.lock();
+                                e.feed(&buf[..n]);
+                                e.take_replies()
+                            };
+                            if !replies.is_empty() {
+                                let _ = input.send(replies);
+                            }
+                            on_signal(Signal::Output);
+                        }
+                    }
+                }
+            })?;
+            drained
+        };
+
+        let (pid, killer) = (child.process_id(), child.clone_killer());
+        {
+            let exited = exited.clone();
+            thread::Builder::new().name("pty-wait".into()).spawn(move || {
+                let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
+                exited.store(true, Ordering::SeqCst);
+                // Let the last words arrive. A background grandchild (or ConPTY) may keep
+                // the output open forever, so do not insist.
+                let _ = drained.recv_timeout(Duration::from_millis(300));
+                on_signal(Signal::Exited(code));
+            })?;
+        }
+        Ok(Pane { emulator, input, master: Mutex::new(pair.master), killer: Mutex::new(killer), pid, exited })
+    }
+
+    pub fn emulator(&self) -> MutexGuard<'_, Emulator> {
+        self.emulator.lock()
+    }
+
+    pub fn write(&self, data: &[u8]) {
+        let _ = self.input.send(data.to_vec());
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        self.emulator().resize(cols, rows);
+        let _ = self.master.lock().resize(size(cols, rows));
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Hangs up, and kills whatever ignores that.
+    pub fn kill(&self) {
+        if self.exited.load(Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // The child leads its own session and process group.
+            let mut groups = vec![pid as i32];
+            groups.extend(self.master.lock().process_group_leader().filter(|&g| g > 1 && g != pid as i32));
+            for g in &groups {
+                unsafe { libc::kill(-g, libc::SIGHUP) };
+            }
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(600));
+                for g in groups {
+                    unsafe { libc::kill(-g, libc::SIGKILL) };
+                }
+            });
+            return;
+        }
+        let _ = self.killer.lock().kill();
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn spawn(argv: &[&str]) -> (Pane, mpsc::Receiver<i32>) {
+        let (tx, rx) = mpsc::channel();
+        let launch = Launch {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: std::env::temp_dir(),
+            env: std::env::vars().collect(),
+            cols: 40,
+            rows: 5,
+            scrollback: 100,
+        };
+        let pane = Pane::spawn(&launch, move |s| {
+            if let Signal::Exited(code) = s {
+                let _ = tx.send(code);
+            }
+        });
+        (pane.unwrap(), rx)
+    }
+
+    fn wait_for(p: &Pane, what: &str) {
+        let start = Instant::now();
+        while !p.emulator().bottom_text().iter().any(|l| l.contains(what)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no {what:?} in {:?}", p.emulator().bottom_text());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn echo_appears_in_snapshot() {
+        let (p, _rx) = spawn(&["cat"]);
+        p.write(b"ping\r");
+        wait_for(&p, "ping");
+        p.kill();
+    }
+
+    #[test]
+    fn exit_code_is_recorded_after_the_last_output() {
+        let (p, rx) = spawn(&["sh", "-c", "echo bye; exit 3"]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(3));
+        assert!(p.emulator().bottom_text()[0].contains("bye"));
+    }
+
+    #[test]
+    fn spawn_missing_command_reports_error() {
+        let launch = Launch { argv: vec!["no-such-command-xyz".into()], cwd: "/".into(), env: vec![("PATH".into(), "/bin".into())], cols: 10, rows: 2, scrollback: 0 };
+        let e = Pane::spawn(&launch, |_| {}).err().expect("must fail").to_string();
+        assert!(e.contains("no-such-command-xyz"), "{e}");
+    }
+
+    #[test]
+    fn kill_takes_the_whole_tree_down() {
+        let (p, rx) = spawn(&["sh", "-c", "trap '' HUP; sleep 100 & echo $! ; wait"]);
+        std::thread::sleep(Duration::from_millis(200));
+        let sleeper: i32 = p.emulator().bottom_text()[0].trim().parse().unwrap();
+        p.kill();
+        rx.recv_timeout(Duration::from_secs(5)).expect("a process that ignores the hangup is killed anyway");
+        let start = Instant::now();
+        while unsafe { libc::kill(sleeper, 0) } == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "child survived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn size_reaches_the_process() {
+        let (p, _rx) = spawn(&["sh", "-c", "stty size; read x; stty size; read x"]);
+        wait_for(&p, "5 40");
+        p.resize(50, 6);
+        p.write(b"\r");
+        wait_for(&p, "6 50");
+        p.kill();
+    }
+
+    #[test]
+    fn inherited_terminal_identity_is_replaced() {
+        let launch = Launch {
+            argv: vec!["sh".into(), "-c".into(), "echo [$TERM][$TMUX][$CLAUDECODE][$FOO]; read x".into()],
+            cwd: "/".into(),
+            env: [("PATH", "/bin:/usr/bin"), ("TERM", "dumb"), ("TMUX", "x"), ("CLAUDECODE", "1"), ("FOO", "bar")].map(|(k, v)| (k.to_string(), v.to_string())).to_vec(),
+            cols: 60,
+            rows: 3,
+            scrollback: 0,
+        };
+        let p = Pane::spawn(&launch, |_| {}).unwrap();
+        wait_for(&p, "[xterm-256color][][][bar]");
+        p.kill();
+    }
+}

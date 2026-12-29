@@ -1,0 +1,228 @@
+//! Reading an agent's state off its title and the bottom of its screen.
+//!
+//! The signals were learned from herdr's detection manifests (Apache-2.0,
+//! https://github.com/herdrdev/herdr) and from the agents themselves.
+
+use crate::proto::{Kind, Status};
+
+/// The state an agent's screen shows, or `None` when it shows nothing recognizable.
+pub fn detect(kind: &Kind, title: &str, screen: &[String]) -> Option<Status> {
+    match kind {
+        Kind::Claude => claude(title, screen),
+        Kind::Codex => codex(title, screen),
+        Kind::Other => None,
+    }
+}
+
+fn claude(title: &str, screen: &[String]) -> Option<Status> {
+    let lead = title.chars().next();
+    if lead.is_some_and(|c| is_braille(c) || ('\u{25D0}'..='\u{25D3}').contains(&c)) {
+        return Some(Status::Working);
+    }
+    // Dialogs are drawn below the last rule; everything above it is conversation.
+    let rule = screen.iter().rposition(|l| is_rule(l));
+    let dialog = tail(&screen[rule.map_or(0, |i| i + 1)..], 30);
+    if has(&dialog, "esc to cancel") && ["enter to confirm", "enter to select", "do you want to proceed?", "do you want to", "requests your input", "run a dynamic workflow?", "tab to amend"].iter().any(|s| has(&dialog, s)) {
+        return Some(Status::Blocked);
+    }
+    let bottom = tail(screen, 14);
+    if bottom.iter().any(|l| claude_busy_line(l)) {
+        return Some(Status::Working);
+    }
+    // The prompt box: a `❯` line between two rules.
+    let boxed = rule.is_some_and(|last| {
+        let above = screen[..last].iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
+        screen[above..last].iter().any(|l| l.trim_start().starts_with('❯'))
+    });
+    (boxed || lead == Some('✳')).then_some(Status::Idle)
+}
+
+/// `✻ Pondering… (12s · ↑ 1.2k tokens)` or a mode line that offers the interrupt key.
+fn claude_busy_line(l: &str) -> bool {
+    let t = l.trim_start();
+    let spinner = t.starts_with(['*', '·', '✢', '✳', '✶', '✻', '✽']);
+    if spinner && t.contains('…') {
+        let after = t.split_once('…').map_or("", |x| x.1).trim_start();
+        return after.is_empty() || after.starts_with('(');
+    }
+    t.starts_with(['⏸', '⏵']) && t.to_lowercase().contains("esc to interrupt")
+}
+
+fn codex(title: &str, screen: &[String]) -> Option<Status> {
+    if title.contains("Action Required") {
+        return Some(Status::Blocked);
+    }
+    if title.split(' ').any(|w| w.chars().count() == 1 && w.chars().all(is_braille)) {
+        return Some(Status::Working);
+    }
+    let bottom = tail(screen, 24);
+    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue"].iter().any(|s| has(&bottom, s)) {
+        return Some(Status::Blocked);
+    }
+    if bottom.iter().any(|l| l.contains(" to interrupt)") && l.trim_start().starts_with(['•', '◦'])) {
+        return Some(Status::Working);
+    }
+    bottom.iter().any(|l| l.starts_with('›')).then_some(Status::Idle)
+}
+
+fn is_braille(c: char) -> bool {
+    ('\u{2800}'..='\u{28FF}').contains(&c)
+}
+
+/// A horizontal line, possibly with a session name set into it.
+fn is_rule(l: &str) -> bool {
+    let t = l.trim();
+    t.starts_with("───") && t.ends_with('─')
+}
+
+fn tail(lines: &[String], n: usize) -> Vec<&str> {
+    let v: Vec<&str> = lines.iter().map(|s| s.as_str()).filter(|l| !l.trim().is_empty()).collect();
+    v[v.len().saturating_sub(n)..].to_vec()
+}
+
+fn has(lines: &[&str], needle: &str) -> bool {
+    lines.iter().any(|l| l.to_lowercase().contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Kind, Status};
+
+    fn claude(title: &str, screen: &str) -> Option<Status> {
+        detect(&Kind::Claude, title, &lines(screen))
+    }
+    fn codex(title: &str, screen: &str) -> Option<Status> {
+        detect(&Kind::Codex, title, &lines(screen))
+    }
+    fn lines(s: &str) -> Vec<String> {
+        s.lines().map(|l| l.to_string()).collect()
+    }
+
+    const CLAUDE_IDLE: &str = "\
+● Done. The login form now validates email.
+
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ? for shortcuts";
+
+    const CLAUDE_WORKING: &str = "\
+● Reading the auth module
+
+✻ Pondering… (12s · ↑ 1.2k tokens · esc to interrupt)
+
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt";
+
+    const CLAUDE_PERMISSION: &str = "\
+● I'll run the tests.
+
+────────────────────────────────────────
+ Bash command
+
+   npm test
+   Run the test suite
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for npm test commands
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+e to explain";
+
+    const CLAUDE_QUESTION: &str = "\
+────────────────────────────────────────
+ ☐ Database
+
+Which database should we use?
+
+❯ 1. PostgreSQL
+  2. SQLite
+
+Enter to select · ↑/↓ to navigate · Esc to cancel";
+
+    #[test]
+    fn claude_states() {
+        assert_eq!(claude("✳ Fix login", CLAUDE_IDLE), Some(Status::Idle));
+        assert_eq!(claude("✳ Fix login", CLAUDE_WORKING), Some(Status::Working));
+        assert_eq!(claude("⠂ Fix login", CLAUDE_IDLE), Some(Status::Working), "the spinner in the title is enough");
+        assert_eq!(claude("◐ Fix login", CLAUDE_IDLE), Some(Status::Working));
+        assert_eq!(claude("✳ Fix login", CLAUDE_PERMISSION), Some(Status::Blocked));
+        assert_eq!(claude("✳ Fix login", CLAUDE_QUESTION), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn claude_trust_dialog_is_blocked() {
+        let s = "\
+────────────────────────────────────────
+ Accessing workspace:
+
+ /home/me/project
+
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+
+ Enter to confirm · Esc to cancel";
+        assert_eq!(claude("", s), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn prose_mentioning_prompts_is_not_blocked() {
+        let s = "\
+● The dialog says \"Do you want to proceed?\" and then
+  ❯ 1. Yes
+  Esc to cancel · Tab to amend
+
+────────────────────────────────────────
+❯ why does it say esc to cancel
+────────────────────────────────────────
+  ? for shortcuts";
+        assert_eq!(claude("✳ x", s), Some(Status::Idle));
+    }
+
+    #[test]
+    fn claude_unreadable_screen_has_no_verdict() {
+        assert_eq!(claude("", "loading"), None);
+        assert_eq!(claude("", ""), None);
+    }
+
+    #[test]
+    fn codex_states() {
+        let idle = "\
+• Added the endpoint.
+
+› Ask Codex to do anything
+
+  gpt-5 default · 98% left · ~/api";
+        let working = "\
+• Ran cargo test
+
+• Working (12s • esc to interrupt)
+
+› Ask Codex to do anything
+
+  gpt-5 default · 98% left · ~/api";
+        let approval = "\
+  Would you like to run the following command?
+
+  $ rm -rf build
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel";
+        assert_eq!(codex("api", idle), Some(Status::Idle));
+        assert_eq!(codex("api", working), Some(Status::Working));
+        assert_eq!(codex("⠹ api", idle), Some(Status::Working));
+        assert_eq!(codex("api", approval), Some(Status::Blocked));
+        assert_eq!(codex("[!] Action Required | api", idle), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn ordinary_terminals_have_no_agent_state() {
+        assert_eq!(detect(&Kind::Other, "⠂ x", &lines(CLAUDE_PERMISSION)), None);
+    }
+}

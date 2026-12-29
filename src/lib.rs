@@ -1,7 +1,9 @@
 //! SINGULARITY: a terminal runtime for many AI coding agents at once.
 pub mod config;
+pub mod gfx;
 pub mod hooks;
 pub mod layout;
 pub mod paths;
 pub mod proto;
+pub mod server;
 pub mod transport;
