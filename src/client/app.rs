@@ -59,6 +59,8 @@ const LATE_DIGIT: Duration = Duration::from_millis(1200);
 const EXTRA_DIGIT: Duration = Duration::from_millis(300);
 /// Who confirms a number with Enter, out of habit, does not mean the agent it opens.
 const LATE_ENTER: Duration = Duration::from_millis(1000);
+/// The next letter of a sentence follows within this time.
+const DOUBT: Duration = Duration::from_millis(300);
 /// A held key repeats faster than anyone presses.
 const REPEAT: Duration = Duration::from_millis(100);
 /// The name in the FLOW band glows this long after a switch.
@@ -90,6 +92,8 @@ struct App {
     /// A number that may still get a second digit.
     digits: Option<(usize, Instant)>,
     late: Option<Late>,
+    /// A letter that is either a choice or the beginning of a sentence.
+    doubt: Option<(Instant, KeyEvent)>,
     /// The last time the key for the next one came.
     nexted: Option<Instant>,
     /// The frame that shows FLOW's last change is on its way to the terminal.
@@ -177,6 +181,7 @@ pub fn run(config: Config) -> Result<()> {
         digits: None,
         late: None,
         nexted: None,
+        doubt: None,
         arriving: false,
         stray_click: false,
         alerts: notify::Alerts::default(),
@@ -472,7 +477,10 @@ impl App {
             self.open_index(n)?;
             self.late = Some(Late { number: n, digits: now + LATE_DIGIT, enter: now + LATE_DIGIT });
         }
-        let asked = self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some();
+        if self.doubt.is_some_and(|d| now.duration_since(d.0) >= DOUBT) {
+            self.settle_doubt()?;
+        }
+        let asked = self.doubt.is_some() || self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some();
         let engaged = self.awaited.is_some() || self.transition.is_some() || self.term.as_ref().is_some_and(|t| t.engaged(&self.world));
         let step = self.flow.tick(now, &self.world, asked || engaged);
         if step != Step::Stay {
@@ -906,6 +914,14 @@ impl App {
         self.toast(tr("that was meant for the last screen — ignored", "切り替え前の操作とみなして無視しました"), theme::AMBER);
     }
 
+    /// Nothing followed: the letter was a choice.
+    fn settle_doubt(&mut self) -> Result<()> {
+        match self.doubt.take() {
+            Some((_, k)) if self.flow.key(Instant::now(), Key::of(&k), &self.world) => self.key(k),
+            _ => Ok(()),
+        }
+    }
+
     fn flow_next(&mut self) -> Result<()> {
         if self.flow.early(Instant::now()) {
             self.ignored();
@@ -1076,6 +1092,21 @@ impl App {
                     // Holding the key down must not run past everyone.
                     let held = self.nexted.replace(now).is_some_and(|t| now.duration_since(t) < REPEAT);
                     return if held || k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
+                }
+            }
+            if self.doubt.is_some() {
+                if matches!(key, Key::Text(_)) && !command {
+                    self.doubt = None;
+                    self.flow.refuse(now);
+                    self.ignored();
+                    return Ok(());
+                }
+                self.settle_doubt()?;
+            }
+            if let (Input::Key(k), false) = (&i, command) {
+                if self.flow.is_doubtful(now, key, &self.world) {
+                    self.doubt = Some((now, *k));
+                    return Ok(());
                 }
             }
             // Keys for us are no answers; all others have to pass.

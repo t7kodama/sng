@@ -46,6 +46,8 @@ const JITTER: Duration = Duration::from_millis(400);
 pub enum Key {
     /// So many characters.
     Text(usize),
+    /// One character, but often a choice.
+    Digit,
     Submit,
     Erase,
     Clear,
@@ -66,6 +68,7 @@ impl Key {
             KeyCode::Char('u' | 'c') if ctrl => Key::Clear,
             KeyCode::Char('p' | 'r' | 'y') if ctrl => Key::Recall,
             KeyCode::Char('h') if ctrl => Key::Erase,
+            KeyCode::Char('0'..='9') if k.modifiers.is_empty() => Key::Digit,
             KeyCode::Char(_) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => Key::Text(1),
             KeyCode::Backspace => Key::Erase,
             KeyCode::Up => Key::Recall,
@@ -114,8 +117,11 @@ pub struct Flow {
     /// The last key that was kept from a pane it was not meant for, and how many
     /// characters have been so in one run.
     dropped: Option<(Instant, usize)>,
-    /// A text was kept from this dialog. If another one comes, it is meant.
-    refused: bool,
+    /// Letters are the first thing this dialog has got: so many.
+    letters: usize,
+    /// It may have texts, because a choice was made before, or because one was kept from
+    /// it already: if another one comes, it is meant.
+    texts: bool,
     /// Put off: in which order, for the state since when, and at what time.
     later: HashMap<PaneId, (u64, Instant, Instant)>,
     rank: u64,
@@ -238,6 +244,7 @@ impl Flow {
         let (last, run) = self.dropped.unwrap_or((now, 0));
         self.dropped = Some(match k {
             Key::Text(n) => (now, run + n),
+            Key::Digit => (now, run + 1),
             // The end of that text. The next Enter is a new one.
             Key::Submit => (last, 0),
             _ => (now, run),
@@ -253,12 +260,41 @@ impl Flow {
         let gap = |t: Instant| now.saturating_duration_since(t);
         let before = gap(moved) < took || self.dropped.is_some_and(|d| gap(d.0) < took + LONG_PAUSE);
         // The first thing a dialog gets is a choice, not a sentence.
-        let astray = !self.refused && self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
-        self.refused |= astray;
+        let astray = !self.texts && self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        self.texts |= astray;
         if before || astray {
             return self.drop_key(now, Key::Text(chars.max(LONG_RUN)));
         }
         true
+    }
+
+    /// Whether a sentence is being typed at a dialog that came up by itself. Dialogs are
+    /// answered with a key or two; the Enter at the end of a sentence would approve.
+    fn is_astray(&mut self, k: Key, world: &World) -> bool {
+        let asked = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        if self.moved.is_none() || self.texts || !asked {
+            return false;
+        }
+        match k {
+            Key::Text(n) => self.letters += n,
+            Key::Submit if self.letters >= 2 => return true,
+            _ => self.texts = true,
+        }
+        self.letters >= LONG_RUN
+    }
+
+    /// Whether a letter should be kept back for a moment: the first one for a dialog that
+    /// came up by itself is either a choice or the beginning of a sentence.
+    pub fn is_doubtful(&self, now: Instant, k: Key, world: &World) -> bool {
+        let asked = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        let first = self.moved.is_some() && !self.texts && self.letters == 0;
+        self.on && k == Key::Text(1) && first && asked && !self.early(now) && !self.same_run(now, k)
+    }
+
+    /// It was the beginning of a sentence.
+    pub fn refuse(&mut self, now: Instant) {
+        self.texts = true;
+        self.drop_key(now, Key::Text(LONG_RUN));
     }
 
     /// Notes a key and says whether it may be delivered.
@@ -270,6 +306,10 @@ impl Flow {
         // that is true for all they type until they pause.
         if self.early(now) || self.same_run(now, k) {
             return self.drop_key(now, k);
+        }
+        if self.is_astray(k, world) {
+            self.texts = true;
+            return self.drop_key(now, Key::Text(LONG_RUN));
         }
         (self.last_key, self.typed, self.dropped) = (Some(now), Some(now), None);
         let Some(p) = self.current.and_then(|c| world.pane(c)) else { return true };
@@ -285,6 +325,7 @@ impl Flow {
         match k {
             _ if choice => {}
             Key::Text(n) => *draft = Draft { count: draft.count + n, typed: true },
+            Key::Digit => *draft = Draft { count: draft.count + 1, typed: true },
             Key::Recall => *draft = Draft { count: draft.count.max(1), typed: true },
             Key::Erase => draft.count = draft.count.saturating_sub(1),
             Key::Submit | Key::Clear | Key::Cancel => draft.count = 0,
@@ -430,7 +471,7 @@ impl Flow {
 
     fn open(&mut self, p: PaneId, now: Instant) -> Step {
         (self.current, self.answered, self.opened, self.moved, self.unseen, self.dropped) = (Some(p), None, Some(now), None, false, None);
-        (self.refused, self.next_door) = (false, None);
+        (self.letters, self.texts, self.next_door) = (0, false, None);
         Step::Open(p)
     }
 }
@@ -774,6 +815,57 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_sentence_is_no_answer_to_a_dialog_either() {
+        // Long after the switch, by someone who looks at the keyboard.
+        let fresh = || {
+            let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+            s.flow.start(s.now, &s.world);
+            s.answer(1);
+            s.wait(2500);
+            s
+        };
+        let mut s = fresh();
+        let got: Vec<bool> = "- tests".chars().map(|_| s.press(Key::Text(1))).collect();
+        assert!(got[2..].iter().all(|g| !g), "{got:?}");
+        s.wait(700);
+        assert!(!s.key(), "above all not the Enter: it would approve");
+        s.wait(1500);
+        assert!(s.press(Key::Text(1)) && s.press(Key::Text(1)) && s.press(Key::Text(1)) && s.key(), "a second try is meant");
+        let mut s = fresh();
+        assert!(s.press(Key::Text(1)) && s.press(Key::Text(1)) && !s.key(), "even a short one");
+        // Choices are made with one key, and may be followed by a text.
+        let mut s = fresh();
+        assert!(s.press(Key::Text(1)) && s.key(), "y, Enter");
+        for choice in [Key::Digit, Key::Other] {
+            let mut s = fresh();
+            assert!(s.press(choice) && (0..9).all(|_| s.press(Key::Text(1))) && s.key(), "{choice:?}");
+        }
+        // Whoever went there by hand knows where they are.
+        let mut s = fresh();
+        s.flow.back(s.now, &s.world);
+        s.becomes(1, Blocked);
+        assert!((0..9).all(|_| s.press(Key::Text(1))) && s.key());
+    }
+
+    #[test]
+    fn only_the_first_letter_for_a_new_dialog_is_doubtful() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        let doubt = |s: &Sim, k| s.flow.is_doubtful(s.now, k, &s.world);
+        assert!(!doubt(&s, Key::Text(1)), "went there by hand");
+        s.answer(1);
+        assert!(!doubt(&s, Key::Text(1)), "too early anyway");
+        s.wait(2000);
+        assert!(doubt(&s, Key::Text(1)));
+        assert!(!doubt(&s, Key::Digit) && !doubt(&s, Key::Submit) && !doubt(&s, Key::Text(5)));
+        s.press(Key::Text(1));
+        assert!(!doubt(&s, Key::Text(1)));
+        s.answer(2);
+        s.wait(2000);
+        assert!(!doubt(&s, Key::Text(1)), "not a dialog");
+    }
+
+    #[test]
     fn a_second_try_is_meant() {
         // Some questions want a text.
         let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
@@ -847,6 +939,7 @@ mod tests {
         assert_eq!(k(KeyCode::Enter, M::SHIFT), Key::Text(1));
         assert_eq!(k(KeyCode::Char('あ'), M::NONE), Key::Text(1));
         assert_eq!(k(KeyCode::Char('A'), M::SHIFT), Key::Text(1));
+        assert_eq!(k(KeyCode::Char('2'), M::NONE), Key::Digit);
         assert_eq!(k(KeyCode::Char('u'), M::CONTROL), Key::Clear);
         assert_eq!(k(KeyCode::Up, M::NONE), Key::Recall);
         assert_eq!(k(KeyCode::PageUp, M::SHIFT), Key::Other);

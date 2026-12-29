@@ -327,6 +327,56 @@ fn a_late_second_digit_is_no_answer() {
 }
 
 #[test]
+fn a_sentence_typed_blindly_approves_nothing() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[]);
+    c.add("bob", &[]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 2");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    wait_flow(&t, "bob");
+    std::thread::sleep(Duration::from_millis(2000)); // looking at the keyboard
+    for ch in "and run the tests\r".chars() {
+        t.keys(&ch.to_string());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    t.wait_text("ignored");
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(c.told(), ["ann|1|1"]);
+    // Not even the first letter has got through: to some, `p` is a permission.
+    t.keys("y");
+    std::thread::sleep(Duration::from_millis(400));
+    t.keys("\r");
+    let start = Instant::now();
+    while c.told().len() < 2 && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.told(), ["ann|1|1", "bob|1|y"]);
+}
+
+#[test]
+fn a_choice_by_letter_arrives_at_once() {
+    let c = Crew::new("off", "");
+    c.add("ann", &[]);
+    c.add("bob", &[]);
+    let t = Terminal::open(&c.s, 120, 32);
+    t.wait_text("BLOCKED 2");
+    t.keys(" ");
+    read(&t, "ann");
+    t.keys("1\r");
+    read(&t, "bob");
+    t.keys("y\r");
+    let start = Instant::now();
+    while c.told().len() < 2 && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(c.told(), ["ann|1|1", "bob|1|y"]);
+    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+}
+
+#[test]
 fn a_number_confirmed_with_enter_answers_nobody() {
     let c = Crew::new("off", "");
     for i in 1..=12 {
@@ -505,7 +555,8 @@ fn operate(fx: &str, answers: usize, impatient: bool) -> Vec<Duration> {
             continue; // answered by what was typed ahead
         }
         let mut hands = Operator { t: &t, who: now.0.clone(), changed: None };
-        hands.type_out(&format!("{}-{}\r", now.0, now.1));
+        // A choice first: a bare sentence is not taken for an answer.
+        hands.type_out(&format!("1{}-{}\r", now.0, now.1));
         sent = Instant::now();
         if impatient && rng.below(6) > 0 {
             // Has more to say to the same agent, with pauses to think, and sends it.
