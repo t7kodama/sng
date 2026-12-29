@@ -61,6 +61,8 @@ pub struct Top {
     selected: Option<PaneId>,
     page: usize,
     pages: usize,
+    /// The rows at the bottom belong to the queue.
+    below: bool,
     size: (u16, u16),
     /// Where the cards belong.
     cards: Vec<(PaneId, usize, Rect)>,
@@ -93,7 +95,7 @@ fn floats(r: Rect) -> [f32; 4] {
 impl Top {
     pub fn new(fx: Fx) -> Top {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Top { ops: Ops::default(), fx, selected: None, page: 0, pages: 1, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
+        Top { ops: Ops::default(), fx, selected: None, page: 0, pages: 1, below: false, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
     }
 
     pub fn fx(&self) -> Fx {
@@ -195,7 +197,8 @@ impl Top {
         // Who waits must be on screen at any size: between the cards, or else below them.
         let everyone = layout::arrange(order.len(), area);
         let middle = middle_room(&everyone.cards, self.size, 96).is_some();
-        let area = if middle || area.h < layout::QUEUE_ROWS * 2 { area } else { Rect { h: area.h - layout::QUEUE_ROWS, ..area } };
+        self.below = !middle && area.h >= layout::QUEUE_ROWS * 2;
+        let area = if self.below { Rect { h: area.h - layout::QUEUE_ROWS, ..area } } else { area };
         let per_page = layout::arrange(order.len(), area).per_page.max(1);
         self.pages = order.len().div_ceil(per_page).max(1);
         self.page = self.page.min(self.pages - 1);
@@ -364,7 +367,7 @@ impl Top {
         if !self.ops.queue.is_empty() || self.ops.flow {
             // Who waits matters more than who did what. Above the skyline if there is
             // room for both; and if the middle is taken, below everyone.
-            let r = if let Some(Rect { x, w, .. }) = middle_room(&rects, (b.w, b.h), 96) {
+            let r = if let Some(Rect { x, w, .. }) = middle_room(&rects, (b.w, b.h), 96).filter(|_| !self.below) {
                 let bars = if self.alive() && rows >= 12 { 4 } else { 0 };
                 if bars > 0 {
                     self.scene.hud.draw_total(b, Rect { x: x + w / 6, y: y1 - 3, w: w * 2 / 3, h: 3 });
@@ -372,7 +375,9 @@ impl Top {
                 Rect { x, y: y0, w, h: rows - bars }
             } else {
                 let h = layout::QUEUE_ROWS.min(b.h.saturating_sub(HEADER + FOOTER));
-                Rect { x: 1, y: y1 + 1 - h, w: b.w.saturating_sub(2), h }
+                let y = y1 + 1 - h;
+                let (x, w) = if self.below { gap(&rects, b.w, (y, y1), 120) } else { (1, b.w.saturating_sub(2)) };
+                Rect { x, y, w, h }
             };
             if !self.cards.iter().any(|c| c.2.y + c.2.h > r.y && c.2.y < r.y + r.h && c.2.x + c.2.w > r.x && c.2.x < r.x + r.w) {
                 self.waiting(world, b, r);
@@ -584,7 +589,7 @@ fn below_core((w, h): (u16, u16)) -> (u16, u16) {
 fn middle_room(cards: &[Rect], size: (u16, u16), max: u16) -> Option<Rect> {
     let (y0, y1) = below_core(size);
     let (x, w) = gap(cards, size.0, (y0, y1), max);
-    (y1.saturating_sub(y0) >= 4 && w >= 40).then(|| Rect { x, y: y0, w, h: y1 - y0 })
+    (y1.saturating_sub(y0) >= 6 && w >= 40).then(|| Rect { x, y: y0, w, h: y1 - y0 })
 }
 
 #[cfg(test)]
@@ -683,6 +688,9 @@ mod tests {
                 t.draw(&w, &mut b);
                 let s = text(&b);
                 assert!(s.contains(&format!("WAITING {n}")), "{cols}x{rows} with {n}:\n{s}");
+                // Not just one or two of many.
+                let listed = (1..=n).filter(|i| t.zones.iter().any(|z| z.0.h == 1 && z.1 == Hit::Pane(*i))).count();
+                assert!(listed >= (n as usize).min(4), "{cols}x{rows} with {n} lists {listed}:\n{s}");
             }
         }
     }
