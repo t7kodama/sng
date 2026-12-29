@@ -136,7 +136,7 @@ fn split_shares_the_area() {
     let a = c.spawn(&["cat"]);
     c.until("listed", |c| c.pane(a).is_some());
     let tab = c.pane(a).unwrap().tab;
-    c.send(ClientMsg::View { tab: Some(tab), cols: 81, rows: 20 });
+    c.send(ClientMsg::View { tab: Some(tab), cols: 81, rows: 20, peek: false });
     let b = c.spawn_spec(SpawnSpec { argv: vec!["cat".into()], split: Some((a, Dir::Right)), env: std::env::vars().collect(), ..Default::default() });
     c.until("both sized", |c| c.last.get(&a).is_some_and(|u| u.cols == 40) && c.last.get(&b).is_some_and(|u| (u.cols, u.rows) == (40, 20)));
     assert_eq!(c.state.tabs.len(), 1);
@@ -153,14 +153,14 @@ fn unopened_panes_already_have_the_right_size() {
     let s = Server::start();
     let mut c = s.client();
     let p = c.spawn(&["cat"]);
-    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41 });
+    c.send(ClientMsg::View { tab: None, cols: 130, rows: 41, peek: false });
     c.until("resized without being opened", |c| c.last.get(&p).is_some_and(|u| (u.cols, u.rows) == (130, 41)));
     // Someone else's open tab is theirs.
     let tab = c.pane(p).unwrap().tab;
     let mut other = s.client();
-    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30 });
+    other.send(ClientMsg::View { tab: Some(tab), cols: 90, rows: 30, peek: false });
     other.until("resized by the one who looks", |c| c.last.get(&p).is_some_and(|u| u.cols == 90));
-    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41 });
+    c.send(ClientMsg::View { tab: None, cols: 131, rows: 41, peek: false });
     std::thread::sleep(Duration::from_millis(500));
     let q = c.spawn(&["cat"]);
     c.until("a later pane", |c| c.last.contains_key(&q));
@@ -344,6 +344,89 @@ fn a_monstrous_title_locks_nobody_out() {
     c.wait_text(p, "done");
     let out = s.cli(&["ls"]);
     assert!(out.status.success() && out.stdout.len() < 1000, "{:?}", out.stderr);
+}
+
+/// A claude that finishes its work with a message, and asks for something when told "ask".
+fn finisher(s: &Server) -> std::path::PathBuf {
+    script(
+        s.path(),
+        "claude",
+        r#"busy() { printf '\033]0;\342\240\202 job\007'; }
+rest() { printf '\033]0;\342\234\263 job\007'; }
+fire() { printf '%s' "$1" | "$SNG_BIN" hook; }
+printf '\033[?2004h'; rest
+while read x; do
+  busy; sleep 0.3
+  case "$x" in
+    *ask*) fire '{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf build"}}'; rest;;
+    *) echo "heard [$x]" | cat -v; fire '{"hook_event_name":"Stop","last_assistant_message":"All green.\n\nShip it?"}'; rest;;
+  esac
+done"#,
+    )
+}
+
+fn spawn_finisher(s: &Server, c: &mut Client) -> PaneId {
+    let mut env: Vec<_> = std::env::vars().collect();
+    env.push(("SNG_BIN".into(), BIN.into()));
+    c.spawn_spec(SpawnSpec { argv: vec![finisher(s).to_str().unwrap().into()], env, ..Default::default() })
+}
+
+#[test]
+fn the_gist_tells_what_an_agent_wants() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.type_in(p, "go\r");
+    c.wait_status(p, Status::Done);
+    assert_eq!(c.pane(p).unwrap().gist, "Ship it?");
+    c.type_in(p, "ask\r");
+    c.wait_status(p, Status::Blocked);
+    assert_eq!(c.pane(p).unwrap().gist, "Bash: rm -rf build");
+}
+
+#[test]
+fn peeking_does_not_mark_as_seen() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.until("listed", |c| c.pane(p).is_some());
+    let tab = c.pane(p).unwrap().tab;
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.type_in(p, "go\r");
+    c.wait_status(p, Status::Done); // although it was on screen the whole time
+    c.send(ClientMsg::View { tab: Some(tab), cols: 80, rows: 24, peek: true });
+    c.send(ClientMsg::List);
+    c.until("still waiting", |c| c.pane(p).is_some_and(|p| p.status == Status::Done));
+    c.send(ClientMsg::Seen { pane: p });
+    c.wait_status(p, Status::Idle);
+}
+
+#[test]
+fn prompt_is_pasted_and_submitted() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    let cat = c.spawn(&["cat"]);
+    std::thread::sleep(Duration::from_millis(300));
+    c.send(ClientMsg::Prompt { panes: vec![p, cat], text: "go on".into() });
+    c.wait_text(p, "heard [");
+    let heard = c.screens[&p].iter().find(|l| l.contains("heard [")).unwrap().clone();
+    assert!(heard.contains("200~go on") && heard.contains("201~"), "as a paste where that is understood: {heard}");
+    c.until("plain where not", |c| c.screens.get(&cat).is_some_and(|s| s.iter().filter(|l| *l == "go on").count() == 2));
+}
+
+#[test]
+fn prompt_spares_agents_that_ask() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = spawn_finisher(&s, &mut c);
+    c.type_in(p, "ask\r");
+    c.wait_status(p, Status::Blocked);
+    c.send(ClientMsg::Prompt { panes: vec![p, 999], text: "yes".into() });
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(ClientMsg::List);
+    c.until("an answer to List", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
+    assert!(!c.screens[&p].iter().any(|l| l.contains("yes")), "text must never answer a dialog: {:?}", c.screens[&p]);
 }
 
 #[test]

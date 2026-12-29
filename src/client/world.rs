@@ -164,6 +164,7 @@ pub fn fake_pane(id: PaneId, tab: TabId, name: &str, status: Status) -> PaneInfo
         exit_code: None,
         tool: None,
         subagents: vec![],
+        gist: String::new(),
         cpu: 1.0,
         mem: 1 << 20,
     }

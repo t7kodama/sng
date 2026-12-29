@@ -4,7 +4,7 @@ use super::emulator::Emulator;
 use anyhow::{anyhow, Result};
 use parking_lot::{Mutex, MutexGuard};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
-use std::io::{Read, Write};
+use std::io::{Read, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -30,12 +30,19 @@ pub enum Signal {
 
 pub struct Pane {
     emulator: Arc<Mutex<Emulator>>,
-    /// Data, and whether it is an answer to a query rather than input.
-    input: mpsc::Sender<(Vec<u8>, bool)>,
+    input: mpsc::Sender<Write>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
+}
+
+struct Write {
+    data: Vec<u8>,
+    /// An answer to a query rather than input.
+    reply: bool,
+    /// Hold back this long before writing.
+    wait: Duration,
 }
 
 /// Time between the hangup and the kill: agents save their session when they go.
@@ -86,13 +93,14 @@ impl Pane {
         let emulator = Arc::new(Mutex::new(Emulator::new(launch.cols, launch.rows, launch.scrollback)));
         let exited = Arc::new(AtomicBool::new(false));
         let on_signal = Arc::new(on_signal);
-        let (input, queue) = mpsc::channel::<(Vec<u8>, bool)>();
+        let (input, queue) = mpsc::channel::<Write>();
         let unread = Arc::new(AtomicUsize::new(0));
 
         let mut writer = pair.master.take_writer()?;
         let written = unread.clone();
         thread::Builder::new().name("pty-write".into()).spawn(move || {
-            for (data, reply) in queue {
+            for Write { data, reply, wait } in queue {
+                thread::sleep(wait);
                 if reply {
                     written.fetch_sub(data.len(), Ordering::SeqCst);
                 }
@@ -122,7 +130,7 @@ impl Pane {
                             };
                             if !replies.is_empty() && unread.load(Ordering::SeqCst) < MAX_UNREAD {
                                 unread.fetch_add(replies.len(), Ordering::SeqCst);
-                                let _ = input.send((replies, true));
+                                let _ = input.send(Write { data: replies, reply: true, wait: Duration::ZERO });
                             }
                             on_signal(Signal::Output);
                         }
@@ -152,7 +160,12 @@ impl Pane {
     }
 
     pub fn write(&self, data: &[u8]) {
-        let _ = self.input.send((data.to_vec(), false));
+        let _ = self.input.send(Write { data: data.to_vec(), reply: false, wait: Duration::ZERO });
+    }
+
+    /// Writes after everything before it, and a pause.
+    pub fn write_later(&self, data: &[u8], wait: Duration) {
+        let _ = self.input.send(Write { data: data.to_vec(), reply: false, wait });
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

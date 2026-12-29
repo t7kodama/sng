@@ -609,7 +609,7 @@ impl App {
     fn tell_view(&mut self) -> Result<()> {
         let area = TermView::area(self.size);
         let tab = self.term.as_ref().map(|t| t.tab);
-        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h })
+        self.conn.send(&ClientMsg::View { tab, cols: area.w, rows: area.h, peek: false })
     }
 
     fn open(&mut self, pane: PaneId) -> Result<()> {

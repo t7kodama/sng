@@ -102,6 +102,8 @@ pub struct PaneInfo {
     /// The tool in use and what it is used on, when hooks tell us.
     pub tool: Option<(String, String)>,
     pub subagents: Vec<Subagent>,
+    /// What the agent said or asked last, in one line; empty if nobody told us.
+    pub gist: String,
     pub cpu: f32,
     pub mem: u64,
 }
@@ -214,8 +216,13 @@ pub enum ClientMsg {
     Attach,
     /// What the client shows: a tab, or nothing but the top screen. The size is the area
     /// tabs get either way, so new panes start out right.
-    View { tab: Option<TabId>, cols: u16, rows: u16 },
+    /// A `peek` shows a tab without marking it as seen: going through the waiting ones, a
+    /// finished agent stays in line until it has been dealt with.
+    View { tab: Option<TabId>, cols: u16, rows: u16, peek: bool },
     Input { pane: PaneId, data: Vec<u8> },
+    /// Pastes a text into each pane and submits it. Agents that show a dialog are left out:
+    /// there it would be an answer.
+    Prompt { panes: Vec<PaneId>, text: String },
     /// Like `Input`, but not something the human did on purpose: pointer motion, focus.
     Report { pane: PaneId, data: Vec<u8> },
     /// Positive scrolls back into history.

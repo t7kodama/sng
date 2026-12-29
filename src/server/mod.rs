@@ -93,6 +93,7 @@ struct Client {
     attached: bool,
     /// The tab on screen, if any.
     tab: Option<TabId>,
+    peek: bool,
     area: (u16, u16),
     state_version: u64,
     /// Generation of each pane's screen this client has.
@@ -221,7 +222,7 @@ fn serve(shared: &Arc<Shared>, mut stream: Stream, id: u64) -> std::io::Result<(
     })?;
     {
         let mut core = shared.core.lock();
-        core.clients.push(Client { id, tx: tx.clone(), attached: false, tab: None, area: (0, 0), state_version: 0, screens: HashMap::new() });
+        core.clients.push(Client { id, tx: tx.clone(), attached: false, tab: None, peek: false, area: (0, 0), state_version: 0, screens: HashMap::new() });
     }
     while let Some(msg) = read_msg::<ClientMsg>(&mut stream)? {
         let reply = handle(shared, id, msg).unwrap_or_else(|e| Some(ServerMsg::Error(format!("{e:#}"))));
@@ -245,15 +246,17 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
                 c.attached = true;
             }
         }
-        ClientMsg::View { tab, cols, rows } => {
+        ClientMsg::View { tab, cols, rows, peek } => {
             if let Some(c) = core.client(client) {
-                (c.tab, c.area) = (tab, (cols, rows));
+                (c.tab, c.area, c.peek) = (tab, (cols, rows), peek);
             }
             core.area = (cols, rows);
             core.settle_at = Some(Instant::now() + SETTLE);
             if let Some(tab) = tab {
                 core.arrange(tab);
-                core.see_tab(tab);
+                if !peek {
+                    core.see_tab(tab);
+                }
             }
         }
         ClientMsg::Input { pane, data } => {
@@ -272,6 +275,18 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
             }
             slot.pane.emulator().scroll_to_bottom();
             slot.pane.write(&data);
+        }
+        ClientMsg::Prompt { panes, text } => {
+            for slot in panes.iter().filter_map(|p| core.slots.get(p)) {
+                let asking = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
+                if asking || slot.info.exit_code.is_some() {
+                    continue;
+                }
+                let modes = slot.pane.emulator().view().modes;
+                slot.pane.write(&crate::client::keys::encode_paste(&text, modes));
+                // Too close to a paste, Enter counts as part of it.
+                slot.pane.write_later(b"\r", Duration::from_millis(150));
+            }
         }
         ClientMsg::Report { pane, data } => {
             if let Some(slot) = core.slots.get(&pane) {
@@ -410,6 +425,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         exit_code: None,
         tool: None,
         subagents: Vec::new(),
+        gist: String::new(),
         cpu: 0.0,
         mem: 0,
     };
@@ -542,7 +558,7 @@ impl Core {
 
     fn watched(&self, slot: &Slot) -> bool {
         let zoomed_out = self.tabs.iter().any(|t| t.id == slot.info.tab && t.zoom.is_some_and(|z| z != slot.info.id));
-        !zoomed_out && self.clients.iter().any(|c| c.tab == Some(slot.info.tab))
+        !zoomed_out && self.clients.iter().any(|c| c.tab == Some(slot.info.tab) && !c.peek)
     }
 
     fn see_tab(&mut self, tab: TabId) {
@@ -605,13 +621,16 @@ impl Core {
         }
         slot.hinted = match &event {
             HookEvent::Prompt | HookEvent::ToolStart { .. } | HookEvent::ToolEnd { .. } => Some(Status::Working),
-            HookEvent::NeedsHuman => Some(Status::Blocked),
-            HookEvent::Stop | HookEvent::SessionEnd => Some(Status::Idle),
+            HookEvent::NeedsHuman { .. } => Some(Status::Blocked),
+            HookEvent::Stop { .. } | HookEvent::SessionEnd => Some(Status::Idle),
             HookEvent::SubagentStart { .. } | HookEvent::SubagentStop { .. } => slot.hinted,
         };
         slot.hinted_at = Instant::now();
         let shown = match event {
-            HookEvent::Prompt => Some(Event::Prompted),
+            HookEvent::Prompt => {
+                slot.info.gist.clear();
+                Some(Event::Prompted)
+            }
             HookEvent::ToolStart { name, detail } => {
                 slot.info.tool = Some((name.clone(), detail.clone()));
                 Some(Event::ToolStart { name, detail })
@@ -636,7 +655,12 @@ impl Core {
                 slot.info.tool = None;
                 None
             }
-            HookEvent::NeedsHuman | HookEvent::Stop => None,
+            HookEvent::NeedsHuman { what: gist } | HookEvent::Stop { said: gist } => {
+                if !gist.is_empty() {
+                    slot.info.gist = gist;
+                }
+                None
+            }
         };
         if let Some(e) = shown {
             self.broadcast(id, e);

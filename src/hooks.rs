@@ -12,10 +12,11 @@ pub enum HookEvent {
     Prompt,
     ToolStart { name: String, detail: String },
     ToolEnd { ok: bool },
-    NeedsHuman,
+    NeedsHuman { what: String },
     SubagentStart { id: String, kind: String },
     SubagentStop { id: String },
-    Stop,
+    /// The turn is over; `said` is the gist of the answer.
+    Stop { said: String },
     SessionEnd,
 }
 
@@ -72,17 +73,41 @@ pub fn parse(payload: &str) -> Option<HookEvent> {
         "PreToolUse" => HookEvent::ToolStart { name: tool_name(&text("tool_name")), detail: tool_detail(&v["tool_input"]) },
         "PostToolUse" => HookEvent::ToolEnd { ok: true },
         "PostToolUseFailure" => HookEvent::ToolEnd { ok: false },
-        "PermissionRequest" => HookEvent::NeedsHuman,
+        "PermissionRequest" => {
+            let (name, detail) = (tool_name(&text("tool_name")), tool_detail(&v["tool_input"]));
+            HookEvent::NeedsHuman { what: if detail.is_empty() { name } else { format!("{name}: {detail}") } }
+        }
         "Notification" => match v["notification_type"].as_str()? {
-            "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" => HookEvent::NeedsHuman,
+            "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" => HookEvent::NeedsHuman { what: gist(&text("message")) },
             _ => return None,
         },
         "SubagentStart" => HookEvent::SubagentStart { id: text("agent_id"), kind: text("agent_type") },
         "SubagentStop" => HookEvent::SubagentStop { id: text("agent_id") },
-        "Stop" => HookEvent::Stop,
+        "Stop" => HookEvent::Stop { said: gist(&text("last_assistant_message")) },
         "SessionEnd" => HookEvent::SessionEnd,
         _ => return None,
     })
+}
+
+/// One line that tells a busy human what an answer is about: the question it ends with,
+/// or else how it begins.
+pub fn gist(message: &str) -> String {
+    let mut code = false;
+    let lines: Vec<String> = message
+        .lines()
+        .filter(|l| {
+            let fence = l.trim_start().starts_with("```");
+            code ^= fence;
+            !fence && !code
+        })
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['#', '-', '*', '>', ' ']);
+            l.replace("**", "").replace('`', "").chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    let question = lines.iter().rev().take(4).find(|l| l.ends_with(['?', '？']));
+    question.or(lines.first()).map(|l| l.chars().take(160).collect()).unwrap_or_default()
 }
 
 fn tool_name(raw: &str) -> String {
@@ -145,8 +170,19 @@ mod tests {
             Some(HookEvent::ToolStart { name: "Bash".into(), detail: "npm test".into() })
         );
         assert_eq!(p(r#"{"hook_event_name":"PostToolUseFailure","tool_name":"Bash"}"#), Some(HookEvent::ToolEnd { ok: false }));
-        assert_eq!(p(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#), Some(HookEvent::NeedsHuman));
-        assert_eq!(p(r#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#), Some(HookEvent::NeedsHuman));
+        assert_eq!(
+            p(r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"terraform apply"}}"#),
+            Some(HookEvent::NeedsHuman { what: "Bash: terraform apply".into() })
+        );
+        assert_eq!(
+            p(r#"{"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"}"#),
+            Some(HookEvent::NeedsHuman { what: "Claude needs your permission".into() })
+        );
+        assert_eq!(
+            p(r###"{"hook_event_name":"Stop","last_assistant_message":"## Done\n\nAll **42** tests pass."}"###),
+            Some(HookEvent::Stop { said: "Done".into() })
+        );
+        assert_eq!(p(r#"{"hook_event_name":"Stop"}"#), Some(HookEvent::Stop { said: String::new() }));
         assert_eq!(p(r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#), None);
         assert_eq!(
             p(r#"{"hook_event_name":"SubagentStart","agent_id":"a1","agent_type":"Explore"}"#),
@@ -154,6 +190,17 @@ mod tests {
         );
         assert_eq!(p(r#"{"hook_event_name":"SomethingNew"}"#), None);
         assert_eq!(p("not json"), None);
+    }
+
+    #[test]
+    fn the_gist_is_the_question_or_else_the_first_line() {
+        assert_eq!(gist("調査が終わりました。\n\n原因は `cache.rs` です。\n\n修正してよいですか？\n"), "修正してよいですか？");
+        assert_eq!(gist("\n\n- **修正**を入れ、`npm test` が通りました。\n- 次は README です。"), "修正を入れ、npm test が通りました。");
+        assert_eq!(gist("Is it A?\nI checked. It is B.\nShall I go on?"), "Shall I go on?");
+        assert_eq!(gist("```rust\nlet x = y?;\n```\nFixed the parser."), "Fixed the parser.", "code is not a question");
+        assert_eq!(gist(""), "");
+        assert!(gist(&"長い".repeat(500)).chars().count() <= 160);
+        assert!(!gist("a\u{1b}[31mb").contains('\u{1b}'));
     }
 
     #[test]
