@@ -271,6 +271,16 @@ fn wrong_protocol_version_is_refused_with_advice() {
 }
 
 #[test]
+fn stop_and_start_again_at_once() {
+    let s = Server::start();
+    for i in 0..4 {
+        let out = s.cli(&["new", "--", "sh", "-c", "trap '' HUP; sleep 60"]);
+        assert!(out.status.success(), "round {i}: {out:?}");
+        assert!(s.cli(&["stop"]).status.success());
+    }
+}
+
+#[test]
 fn stop_needs_no_handshake() {
     // So that a new `sng` can end a server left over from an older version.
     let mut s = Server::start();

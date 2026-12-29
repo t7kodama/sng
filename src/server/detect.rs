@@ -222,6 +222,21 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     }
 
     #[test]
+    fn real_screens() {
+        // Captured from Claude Code 2.1.358 and Codex 0.180.0.
+        let c = |s| claude("✳ Claude Code", s);
+        assert_eq!(c(include_str!("../../tests/screens/claude-idle.txt")), Some(Status::Idle));
+        assert_eq!(c(include_str!("../../tests/screens/claude-working.txt")), Some(Status::Working));
+        assert_eq!(c(include_str!("../../tests/screens/claude-permission.txt")), Some(Status::Blocked));
+        assert_eq!(claude("", include_str!("../../tests/screens/claude-trust.txt")), Some(Status::Blocked));
+        // With a title that gives nothing away, the screen has to do.
+        let x = |s| codex("proj", s);
+        assert_eq!(x(include_str!("../../tests/screens/codex-idle.txt")), Some(Status::Idle));
+        assert_eq!(x(include_str!("../../tests/screens/codex-working.txt")), Some(Status::Working));
+        assert_eq!(x(include_str!("../../tests/screens/codex-permission.txt")), Some(Status::Blocked));
+    }
+
+    #[test]
     fn ordinary_terminals_have_no_agent_state() {
         assert_eq!(detect(&Kind::Other, "⠂ x", &lines(CLAUDE_PERMISSION)), None);
     }

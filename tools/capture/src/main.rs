@@ -61,7 +61,8 @@ impl Camera {
             Color::Idx(i) => xterm(i),
             Color::Rgb(r, g, b) => (r, g, b),
         };
-        for y in 0..v.rows as usize {
+        // Grounds first, then characters: wide ones reach into the next cell.
+        for (pass, y) in (0..2).flat_map(|p| (0..v.rows as usize).map(move |y| (p, y))) {
             let line = &v.lines[y];
             for x in 0..v.cols as usize {
                 let blank = Default::default();
@@ -74,7 +75,10 @@ impl Camera {
                     fg = sng::gfx::color::mix(bg, fg, 0.55);
                 }
                 let (px, py) = (x * self.cw, y * self.ch);
-                fill(&mut img, w, px, py, self.cw, self.ch, bg);
+                if pass == 0 {
+                    fill(&mut img, w, px, py, self.cw, self.ch, bg);
+                    continue;
+                }
                 if c.ch != ' ' && c.ch != '\0' && !self.block(&mut img, w, px, py, c.ch, fg) {
                     self.glyph(&mut img, w, h, px, py, c.ch, c.attrs & attr::BOLD != 0, fg);
                 }

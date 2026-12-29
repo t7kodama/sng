@@ -1,0 +1,9 @@
+  >_ OpenAI Codex (v0.180.0)
+     /home/me/proj2
+› 一行目
+  二行目ですhello
+• 完了しました。
+  Worked for 3s • 15:13
+› Ask Codex to do anything
+  mock default · /home/me/proj2 · 一行目 二行目ですhello
+  ← for agents · ? for shortcuts                                                                                  ⚠ 2 warnings · f2 to view

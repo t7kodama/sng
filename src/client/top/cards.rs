@@ -82,7 +82,7 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
         bottom -= 1;
     }
     // From the bottom up: pulse, tool line, then as much of the terminal as fits.
-    if !(blocked && h < 5) {
+    if !blocked {
         let load = if p.cpu >= 1.0 { format!(" {:>3.0}%", p.cpu) } else { String::new() };
         let load = if iw > 18 { load } else { String::new() };
         let tall = if h >= 9 { 2 } else { 1 };
@@ -104,7 +104,7 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
     }
     if let Some(s) = card.screen {
         let rows = (bottom - y).max(0) as usize;
-        let lines = if blocked { question(s, rows) } else { latest(s, rows, p.kind != Kind::Other) };
+        let lines = if blocked { question(s, rows, &p.kind) } else { latest(s, rows, &p.kind) };
         let shade = if blocked { 0.95 } else { 0.68 };
         for (i, row) in lines.into_iter().enumerate() {
             screen_line(b, ix, y + 1 + i as i32, iw, row, shade);
@@ -190,30 +190,41 @@ fn string(row: &Row) -> String {
     row.iter().filter(|c| c.ch != '\0').map(|c| c.ch).collect()
 }
 
-/// The last lines with something on them. Agents keep an input box at the bottom, framed
-/// by rules; the news is above it.
-fn latest(s: &Screen, n: usize, agent: bool) -> Vec<&Row> {
-    let mut end = s.lines.len();
-    if agent {
-        let rules: Vec<usize> = (0..s.lines.len()).filter(|&i| is_rule(&string(&s.lines[i]))).collect();
-        if let [.., first, last] = rules[..] {
-            let below = s.lines[last..].iter().filter(|r| !is_blank(r)).count();
-            if last - first < 12 && below < 8 {
-                end = first;
+/// The last lines with something on them. Agents keep an input box at the bottom; the
+/// news is above it.
+fn latest<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
+    let text: Vec<String> = s.lines.iter().map(string).collect();
+    let end = match kind {
+        // Claude frames its input with two rules.
+        Kind::Claude => {
+            let rules: Vec<usize> = (0..text.len()).filter(|&i| is_rule(&text[i])).collect();
+            match rules[..] {
+                [.., first, last] if last - first < 12 && text[last..].iter().filter(|l| !l.trim().is_empty()).count() < 8 => Some(first),
+                _ => None,
             }
         }
-    }
-    let mut v: Vec<&Row> = s.lines[..end].iter().rev().filter(|r| !is_blank(r)).take(n).collect();
+        Kind::Codex => text.iter().rposition(|l| l.starts_with('›')),
+        Kind::Other => None,
+    };
+    let mut v: Vec<&Row> = s.lines[..end.unwrap_or(s.lines.len())].iter().rev().filter(|r| !is_blank(r)).take(n).collect();
     v.reverse();
     v
 }
 
-/// What a blocked agent wants to know: the dialog below the last rule.
-fn question(s: &Screen, n: usize) -> Vec<&Row> {
-    let start = s.lines.iter().rposition(|r| is_rule(&string(r))).map_or(0, |i| i + 1);
-    let v: Vec<&Row> = s.lines[start..].iter().filter(|r| !is_blank(r) && !string(r).to_lowercase().contains("esc to cancel")).take(n).collect();
+/// What a blocked agent wants to know: the dialog at the bottom, without its ornaments.
+fn question<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
+    let text: Vec<String> = s.lines.iter().map(|r| string(r).trim().to_lowercase()).collect();
+    let asks = |l: &String| ["would you like to", "do you want to", "do you trust", "allow command"].iter().any(|q| l.starts_with(q));
+    // Claude puts the matter between a rule and the question, Codex below the question.
+    let start = match kind {
+        Kind::Codex => text.iter().rposition(asks),
+        _ => text.iter().rposition(|l| is_rule(l)).map(|i| i + 1),
+    };
+    let start = start.unwrap_or(0);
+    let ornament = |l: &str| l.is_empty() || l.contains("esc to cancel") || l.chars().all(|c| matches!(c, '╌' | '─' | '━' | '-'));
+    let v: Vec<&Row> = s.lines[start..].iter().zip(&text[start..]).filter(|(_, l)| !ornament(l)).map(|x| x.0).take(n).collect();
     if v.is_empty() {
-        latest(s, n, false)
+        latest(s, n, &Kind::Other)
     } else {
         v
     }
@@ -235,5 +246,48 @@ fn screen_line(b: &mut Buffer, x: i32, y: i32, w: usize, row: &Row, shade: f32) 
         if width(c.ch.encode_utf8(&mut [0; 4])) + i <= w {
             b.text_over(x + i as i32, y, c.ch.encode_utf8(&mut [0; 4]), rgb(scale(fg, shade)), c.attrs & attr::BOLD);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::world::{fake_screen, World};
+
+    fn screen(lines: &str) -> Screen {
+        let mut w = World::default();
+        w.apply(&fake_screen(1, 80, 30, &lines.lines().collect::<Vec<_>>()));
+        w.screens.remove(&1).unwrap()
+    }
+
+    fn text(rows: Vec<&Row>) -> Vec<String> {
+        rows.into_iter().map(|r| string(r).trim().to_string()).collect()
+    }
+
+    // As drawn by Claude Code 2.1.358 and Codex 0.180.0.
+    const CLAUDE: &str = include_str!("../../../tests/screens/claude-permission.txt");
+    const CODEX: &str = include_str!("../../../tests/screens/codex-permission.txt");
+
+    #[test]
+    fn the_matter_comes_first() {
+        assert_eq!(text(question(&screen(CLAUDE), 4, &Kind::Claude)), ["Bash command", "Create a file and list", "touch made-by-mock && ls -la", "Do you want to proceed?"]);
+        assert_eq!(
+            text(question(&screen(CODEX), 4, &Kind::Codex)),
+            ["Would you like to run the following command?", "Environment: local", "Reason: create a file", "$ touch made-by-mock"]
+        );
+    }
+
+    #[test]
+    fn input_boxes_are_not_news() {
+        let idle = screen(include_str!("../../../tests/screens/claude-idle.txt"));
+        assert_eq!(text(latest(&idle, 2, &Kind::Claude)), ["● 完了しました。ファイルを作成し、一覧を確認しました。", "✻ Sautéed for 5s · done 3:11 PM"]);
+        let idle = screen(include_str!("../../../tests/screens/codex-idle.txt"));
+        assert_eq!(text(latest(&idle, 2, &Kind::Codex)), ["• 完了しました。", "Worked for 3s • 15:13"]);
+    }
+
+    #[test]
+    fn an_empty_screen_is_fine() {
+        assert!(question(&screen(""), 5, &Kind::Claude).is_empty());
+        assert!(latest(&screen(""), 5, &Kind::Codex).is_empty());
     }
 }

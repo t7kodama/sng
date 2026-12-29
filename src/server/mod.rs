@@ -94,8 +94,13 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
     transport::create_private_dir(&dir)?;
     // The lock lives as long as the process, however it ends.
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("server.lock"))?;
-    if lock.try_lock().is_err() {
-        bail!("a server is already running in {}", dir.display());
+    let start = Instant::now();
+    while lock.try_lock().is_err() {
+        // Someone who holds the lock but no longer answers is on the way out.
+        if transport::connect(&dir).is_ok() || start.elapsed() > Duration::from_secs(5) {
+            bail!("a server is already running in {}", dir.display());
+        }
+        thread::sleep(Duration::from_millis(15));
     }
     let listener = transport::bind(&dir, transport::default_kind(&dir))?;
     let _ = std::env::set_current_dir(crate::paths::home());

@@ -22,3 +22,7 @@ png = "0.17"
 [[bin]]
 name = "still"
 path = "src/still.rs"
+
+[[bin]]
+name = "peek"
+path = "src/peek.rs"
