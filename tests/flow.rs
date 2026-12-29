@@ -97,11 +97,14 @@ fn next_goes_on_without_an_answer() {
     t.wait("everyone", |l| l[0].contains("BLOCKED 2") && l[0].contains("DONE 1"));
     t.keys(" ");
     wait_flow(&t, "ann");
+    std::thread::sleep(Duration::from_millis(150)); // nobody is faster, but a held key is
     t.keys(NEXT);
     wait_flow(&t, "bob");
+    std::thread::sleep(Duration::from_millis(150)); // nobody is faster, but a held key is
     t.keys(NEXT);
     wait_flow(&t, "cid"); // finished work after questions, but before those put off
     std::thread::sleep(Duration::from_millis(1100)); // long enough to have read it
+    std::thread::sleep(Duration::from_millis(150)); // nobody is faster, but a held key is
     t.keys(NEXT);
     wait_flow(&t, "ann");
     t.keys(&format!("{PREFIX}u"));
@@ -321,6 +324,40 @@ fn a_late_second_digit_is_no_answer() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(c.told(), ["no1|1|ok"]);
+}
+
+#[test]
+fn a_number_confirmed_with_enter_answers_nobody() {
+    let c = Crew::new("off", "");
+    for i in 1..=12 {
+        c.add(&format!("no{i}"), &[]);
+    }
+    let t = Terminal::open(&c.s, 170, 48);
+    t.wait_text("no12");
+    t.keys("12");
+    std::thread::sleep(Duration::from_millis(200));
+    t.keys("\r");
+    t.wait_inside("no12 wants");
+    t.keys(&format!("{PREFIX}3"));
+    std::thread::sleep(Duration::from_millis(200));
+    t.keys("\r");
+    t.wait_inside("no3 wants");
+    t.keys(&format!("{PREFIX}1"));
+    std::thread::sleep(Duration::from_millis(560));
+    t.keys("1");
+    std::thread::sleep(Duration::from_millis(150));
+    t.keys("\r");
+    t.wait_inside("no1 wants");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(c.told().is_empty(), "{:?}", c.told());
+    // An answer after reading still counts.
+    std::thread::sleep(Duration::from_millis(900));
+    t.keys("\r");
+    let start = Instant::now();
+    while c.told().is_empty() && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(c.told(), ["no1|1|"]);
 }
 
 #[test]

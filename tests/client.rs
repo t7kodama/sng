@@ -365,7 +365,7 @@ fn only_the_pane_in_use_may_set_the_clipboard() {
     t.wait_text("beta");
     t.keys("1");
     t.wait("alpha", |l| l[0].contains("alpha") && !l[0].contains("AGENTS"));
-    t.keys("\r");
+    t.keys("x\r");
     t.wait_inside("sent");
     std::thread::sleep(Duration::from_millis(1900));
     assert_eq!(t.pane.emulator().take_signals().clipboard.as_deref(), Some("alpha"), "beta wrote later, unseen");

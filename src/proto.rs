@@ -255,8 +255,9 @@ pub enum ServerMsg {
     Beat(Vec<Beat>),
     Event { pane: PaneId, event: Event },
     Spawned { pane: PaneId, tab: TabId },
-    /// Who got an instruction and who was left out.
-    Prompted { sent: Vec<PaneId>, left: Vec<PaneId> },
+    /// Who got an instruction, who has it in the input line but not submitted, because a
+    /// question came up right then, and who was left out.
+    Prompted { sent: Vec<PaneId>, held: Vec<PaneId>, left: Vec<PaneId> },
     Ok,
     Error(String),
     Bye,

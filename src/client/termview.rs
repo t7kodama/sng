@@ -133,8 +133,11 @@ impl TermView {
     /// Whether the human is in the middle of something with the mouse, or reads what has
     /// scrolled by.
     pub fn engaged(&self, world: &World) -> bool {
-        let back = |p: &(PaneId, Rect)| world.screens.get(&p.0).is_some_and(|s| s.offset > 0);
-        self.drag.is_some() || self.selection.is_some() || self.panes(world).iter().any(back)
+        self.drag.is_some() || self.selection.is_some() || self.scrolled(world)
+    }
+
+    pub fn scrolled(&self, world: &World) -> bool {
+        self.panes(world).iter().any(|p| world.screens.get(&p.0).is_some_and(|s| s.offset > 0))
     }
 
     pub fn focus(&self, world: &World) -> Option<PaneId> {

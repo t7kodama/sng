@@ -250,15 +250,21 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
             }
         }
         ClientMsg::View { tab, cols, rows, peek, away } => {
+            let used = core.clients.iter().any(|c| c.id != client && c.attached && !c.away && c.area.0 > 0);
             let Some(c) = core.client(client) else { return Ok(None) };
             let same = (c.tab, c.area) == (tab, (cols, rows));
+            let resized = c.area != (cols, rows);
             (c.tab, c.area, c.peek, c.away) = (tab, (cols, rows), peek, away);
             core.version += 1; // others see who looks at what
             if same && away {
                 return Ok(None); // whoever has the focus now decides the size
             }
             core.area = (cols, rows);
-            core.settle_at = Some(Instant::now() + SETTLE);
+            // Hidden tabs follow the window only when it changes, not whenever another one
+            // is used: every new size makes every agent redraw.
+            if resized && !(away && used) {
+                core.settle_at = Some(Instant::now() + SETTLE);
+            }
             if let Some(tab) = tab {
                 core.arrange(tab);
                 if !peek {
@@ -639,6 +645,7 @@ impl Core {
         if slot.info.exit_code.is_some() {
             return Ok(());
         }
+        let asking = slot.hinted == Some(Status::Blocked) || slot.tracker.status() == Status::Blocked;
         slot.hinted = match &event {
             HookEvent::Prompt | HookEvent::ToolStart { .. } | HookEvent::ToolEnd { .. } => Some(Status::Working),
             HookEvent::NeedsHuman { .. } => Some(Status::Blocked),
@@ -656,7 +663,10 @@ impl Core {
                 Some(Event::ToolStart { name, detail })
             }
             HookEvent::ToolEnd { ok } => {
-                slot.info.gist.clear();
+                // Of several at once, another one may still wait for its permission.
+                if slot.tracker.status() != Status::Blocked {
+                    slot.info.gist.clear();
+                }
                 (!ok).then_some(Event::ToolFailed)
             }
             HookEvent::SubagentStart { id, .. } if slot.gone.contains(&id) => None,
@@ -678,7 +688,13 @@ impl Core {
                 slot.info.tool = None;
                 None
             }
-            HookEvent::NeedsHuman { again: true, .. } if !slot.info.gist.is_empty() => None,
+            HookEvent::NeedsHuman { again: true, .. } => {
+                // Its words are the same for everyone; the screen says more.
+                if !asking {
+                    slot.info.gist.clear();
+                }
+                None
+            }
             HookEvent::NeedsHuman { what: gist, .. } | HookEvent::Stop { said: gist } => {
                 slot.info.gist = gist;
                 None
@@ -869,7 +885,7 @@ impl Core {
 
 /// Hands a text to several agents and submits it.
 fn instruct(shared: &Shared, panes: Vec<PaneId>, text: &str) -> ServerMsg {
-    let (mut sent, mut left) = (Vec::new(), Vec::new());
+    let (mut sent, mut held, mut left) = (Vec::new(), Vec::new(), Vec::new());
     {
         let core = shared.core.lock();
         for id in panes {
@@ -892,11 +908,11 @@ fn instruct(shared: &Shared, panes: Vec<PaneId>, text: &str) -> ServerMsg {
         if let Some(slot) = slot {
             slot.pane.write(b"\r");
         } else {
-            left.push(*id);
+            held.push(*id);
         }
         slot.is_some()
     });
-    ServerMsg::Prompted { sent, left }
+    ServerMsg::Prompted { sent, held, left }
 }
 
 /// Watches the process trees: which agent runs where, and what it costs.

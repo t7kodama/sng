@@ -57,6 +57,10 @@ const SECOND_DIGIT: Duration = Duration::from_millis(450);
 const LATE_DIGIT: Duration = Duration::from_millis(1200);
 /// The same after a number that cannot have a second digit: a slip of the finger.
 const EXTRA_DIGIT: Duration = Duration::from_millis(300);
+/// Who confirms a number with Enter, out of habit, does not mean the agent it opens.
+const LATE_ENTER: Duration = Duration::from_millis(1000);
+/// A held key repeats faster than anyone presses.
+const REPEAT: Duration = Duration::from_millis(100);
 /// The name in the FLOW band glows this long after a switch.
 const FLASH: Duration = Duration::from_millis(600);
 
@@ -67,6 +71,16 @@ struct Held {
     inputs: Vec<Input>,
 }
 
+/// A number that has just opened an agent. The hands may not be done with it.
+#[derive(Clone, Copy)]
+struct Late {
+    number: usize,
+    /// Until when a digit belongs to it, if there is such a number.
+    digits: Instant,
+    /// Until when an Enter belongs to it.
+    enter: Instant,
+}
+
 struct App {
     conn: Conn,
     config: Config,
@@ -75,8 +89,9 @@ struct App {
     flow: Flow,
     /// A number that may still get a second digit.
     digits: Option<(usize, Instant)>,
-    /// Until when digits are more likely part of a number than meant for the terminal.
-    late: Option<Instant>,
+    late: Option<Late>,
+    /// The last time the key for the next one came.
+    nexted: Option<Instant>,
     /// The frame that shows FLOW's last change is on its way to the terminal.
     arriving: bool,
     /// The button went down too early for the pane below; the rest of it goes nowhere.
@@ -161,6 +176,7 @@ pub fn run(config: Config) -> Result<()> {
         flow: Flow::default(),
         digits: None,
         late: None,
+        nexted: None,
         arriving: false,
         stray_click: false,
         alerts: notify::Alerts::default(),
@@ -454,7 +470,7 @@ impl App {
         if let Some((n, _)) = self.digits.filter(|d| now.duration_since(d.1) > SECOND_DIGIT) {
             self.digits = None;
             self.open_index(n)?;
-            self.late = Some(now + LATE_DIGIT);
+            self.late = Some(Late { number: n, digits: now + LATE_DIGIT, enter: now + LATE_DIGIT });
         }
         let asked = self.dialog.is_some() || self.prefixed.is_some() || self.held.is_some() || self.digits.is_some();
         let engaged = self.awaited.is_some() || self.transition.is_some() || self.term.as_ref().is_some_and(|t| t.engaged(&self.world));
@@ -492,8 +508,14 @@ impl App {
         if self.flow.drafting(&self.world) {
             return Some((tr("✎ not sent yet", "✎ 未送信の文があります"), theme::AMBER));
         }
-        let alone = self.top.ops.queue.iter().all(|q| *q == current);
-        alone.then_some((tr("nobody else is waiting", "ほかに待ちはありません"), theme::SLATE))
+        if self.term.as_ref().is_some_and(|t| t.scrolled(&self.world)) {
+            return Some((tr("scrolled back — FLOW stays", "さかのぼって表示中 — FLOW は待機"), theme::AMBER));
+        }
+        if self.top.ops.queue.iter().all(|q| *q == current) {
+            return Some((tr("nobody else is waiting", "ほかに待ちはありません"), theme::SLATE));
+        }
+        let elsewhere = self.flow.upcoming(&self.world, false).is_none();
+        elsewhere.then_some((tr("the others are on screen in another window", "ほかの待ちは別のウィンドウに表示中"), theme::SLATE))
     }
 
     fn draw(&mut self, b: &mut Buffer) -> Option<Cursor> {
@@ -695,15 +717,19 @@ impl App {
                 self.top.event(pane, &event, &self.world);
                 self.dirty |= self.term.is_none();
             }
-            ServerMsg::Prompted { sent, left } => {
+            ServerMsg::Prompted { sent, held, left } => {
                 // Who has not got it keeps the mark, for another try.
                 self.top.ops.marks = left.iter().copied().filter(|p| self.world.pane(*p).is_some()).collect();
+                let names = |v: &[PaneId]| v.iter().filter_map(|p| Some(self.world.pane(*p)?.name.clone())).collect::<Vec<_>>().join(", ");
                 let mut text = tr("sent to {}", "{} 体に送りました").replace("{}", &sent.len().to_string());
                 if !left.is_empty() {
-                    let names: Vec<&str> = left.iter().filter_map(|p| Some(&*self.world.pane(*p)?.name)).collect();
-                    text += &tr(" — not to {}, who is asking something", " — 質問中の {} には送っていません").replace("{}", &names.join(", "));
+                    text += &tr(" — not to {}, who is asking something", " — 質問中の {} には送っていません").replace("{}", &names(&left));
                 }
-                self.toast(text, if left.is_empty() { theme::GREEN } else { theme::AMBER });
+                if !held.is_empty() {
+                    // Another try would paste it twice.
+                    text += &tr(" — in {} it is typed but not sent: a question came up", " — {} は入力済み・未送信（直後に質問が出たため）").replace("{}", &names(&held));
+                }
+                self.toast(text, if left.is_empty() && held.is_empty() { theme::GREEN } else { theme::AMBER });
             }
             ServerMsg::Beat(_) => self.dirty |= self.term.is_none(),
             _ => {}
@@ -827,7 +853,8 @@ impl App {
             return Ok(());
         }
         if n * 10 > last {
-            self.late = Some(Instant::now() + EXTRA_DIGIT);
+            let now = Instant::now();
+            self.late = Some(Late { number: n, digits: now + EXTRA_DIGIT, enter: now + LATE_ENTER });
             return self.open_index(n);
         }
         self.digits = Some((n, Instant::now()));
@@ -1026,17 +1053,29 @@ impl App {
             }
             self.hush = None;
             let command = prefix || self.prefixed.is_some() || self.digits.is_some();
-            let digit = matches!(&i, Input::Key(k) if matches!(k.code, KeyCode::Char('0'..='9')) && k.modifiers.is_empty());
-            if let Some(until) = self.late.take().filter(|t| now < *t && digit && !command) {
-                self.late = Some(until);
-                self.toast(tr("a late digit — ignored", "遅れて届いた番号とみなして無視しました"), theme::AMBER);
-                return Ok(());
+            if let (Some(late), Input::Key(k), false) = (self.late.take(), &i, command) {
+                match k.code {
+                    KeyCode::Char(c @ '0'..='9') if k.modifiers.is_empty() && now < late.digits => {
+                        // The second digit, if there is such a number; or a slip right after
+                        // one that needed no second digit.
+                        let last = self.world.order().len();
+                        let longer = late.number * 10 + c as usize - '0' as usize;
+                        if longer <= last || late.number * 10 > last {
+                            self.late = Some(late);
+                            self.toast(tr("a late digit — ignored", "遅れて届いた番号とみなして無視しました"), theme::AMBER);
+                            return Ok(());
+                        }
+                    }
+                    KeyCode::Enter if k.modifiers.is_empty() && now < late.enter => return Ok(()),
+                    _ => {}
+                }
             }
             if let (true, Some(_), Input::Key(k)) = (self.flow.on(), &self.term, &i) {
                 if is_key(k, self.next) {
                     (self.prefixed, self.digits) = (None, None);
                     // Holding the key down must not run past everyone.
-                    return if k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
+                    let held = self.nexted.replace(now).is_some_and(|t| now.duration_since(t) < REPEAT);
+                    return if held || k.kind == KeyEventKind::Repeat { Ok(()) } else { self.flow_next() };
                 }
             }
             // Keys for us are no answers; all others have to pass.

@@ -27,7 +27,9 @@ const LONG_RUN: usize = 3;
 /// The Enter that belongs to a dropped text may come this much later.
 const TAIL: Duration = Duration::from_secs(3);
 /// Input methods deliver a text at once; nobody composes a character faster than this.
-const COMPOSE: Duration = Duration::from_millis(200);
+const COMPOSE: Duration = Duration::from_millis(300);
+/// Who has used the pane next door may still have something to do there.
+const NEIGHBOR: Duration = Duration::from_secs(10);
 /// What was on screen for less than this has not been read.
 const SEEN: Duration = Duration::from_millis(1000);
 /// A request has to last this long before the screen changes for it.
@@ -81,16 +83,28 @@ pub enum Step {
     Rest,
 }
 
+/// What has been typed into an agent's input line and not been sent.
+#[derive(Clone, Copy, Default)]
+struct Draft {
+    /// Characters, as far as keys tell.
+    count: usize,
+    /// Something was typed since the line was last seen empty.
+    typed: bool,
+}
+
 #[derive(Default)]
 pub struct Flow {
     on: bool,
     current: Option<PaneId>,
     /// The last sign of busy hands.
     last_key: Option<Instant>,
+    /// The last key that was delivered.
+    typed: Option<Instant>,
+    /// The last key for a neighbor of the current pane.
+    next_door: Option<Instant>,
     /// When something was sent for the current question.
     answered: Option<Instant>,
-    /// Characters typed but not sent, for every pane.
-    drafts: HashMap<PaneId, usize>,
+    drafts: HashMap<PaneId, Draft>,
     /// When the current one came on screen, by whatever way.
     opened: Option<Instant>,
     /// When the screen last changed without being asked to.
@@ -100,6 +114,8 @@ pub struct Flow {
     /// The last key that was kept from a pane it was not meant for, and how many
     /// characters have been so in one run.
     dropped: Option<(Instant, usize)>,
+    /// A text was kept from this dialog. If another one comes, it is meant.
+    refused: bool,
     /// Put off: in which order, for the state since when, and at what time.
     later: HashMap<PaneId, (u64, Instant, Instant)>,
     rank: u64,
@@ -170,7 +186,7 @@ impl Flow {
 
     pub fn start(&mut self, now: Instant, world: &World) -> Step {
         *self = Flow { on: true, rank: 1, ..Flow::default() };
-        self.go_on(now, world)
+        self.go_on(now, world, false)
     }
 
     /// Takes a pane that is already open as the current one.
@@ -214,16 +230,16 @@ impl Flow {
     fn same_run(&self, now: Instant, k: Key) -> bool {
         self.dropped.is_some_and(|(t, n)| {
             let gap = now.saturating_duration_since(t);
-            gap < if n >= LONG_RUN { LONG_PAUSE } else { PAUSE } || (k == Key::Submit && n > 0 && gap < TAIL)
+            gap < if n >= LONG_RUN { LONG_PAUSE } else { PAUSE } || (k == Key::Submit && n >= LONG_RUN && gap < TAIL)
         })
     }
 
     fn drop_key(&mut self, now: Instant, k: Key) -> bool {
-        let run = self.dropped.map_or(0, |d| d.1);
+        let (last, run) = self.dropped.unwrap_or((now, 0));
         self.dropped = Some(match k {
             Key::Text(n) => (now, run + n),
             // The end of that text. The next Enter is a new one.
-            Key::Submit => (now, 0),
+            Key::Submit => (last, 0),
             _ => (now, run),
         });
         false
@@ -232,10 +248,13 @@ impl Flow {
     /// Whether a text that arrives all at once, from an input method, was begun with this
     /// screen in view. Until then it was invisible to us.
     pub fn commit(&mut self, now: Instant, chars: usize, world: &World) -> bool {
-        let Some(moved) = self.moved.filter(|t| self.on && self.last_key.is_none_or(|k| k <= *t)) else { return true };
-        let before = COMPOSE * chars as u32 > now.saturating_duration_since(moved);
+        let Some(moved) = self.moved.filter(|t| self.on && self.typed.is_none_or(|k| k <= *t)) else { return true };
+        let took = COMPOSE * chars as u32;
+        let gap = |t: Instant| now.saturating_duration_since(t);
+        let before = gap(moved) < took || self.dropped.is_some_and(|d| gap(d.0) < took + LONG_PAUSE);
         // The first thing a dialog gets is a choice, not a sentence.
-        let astray = self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        let astray = !self.refused && self.current.and_then(|c| world.pane(c)).is_some_and(|p| asks(world, p));
+        self.refused |= astray;
         if before || astray {
             return self.drop_key(now, Key::Text(chars.max(LONG_RUN)));
         }
@@ -252,21 +271,26 @@ impl Flow {
         if self.early(now) || self.same_run(now, k) {
             return self.drop_key(now, k);
         }
-        (self.last_key, self.dropped) = (Some(now), None);
+        (self.last_key, self.typed, self.dropped) = (Some(now), Some(now), None);
         let Some(p) = self.current.and_then(|c| world.pane(c)) else { return true };
         // In a split, the keys may go to a neighbor.
         let target = world.tab(p.tab).map_or(p.id, |t| t.zoom.unwrap_or(t.focus));
+        if target != p.id {
+            self.next_door = Some(now);
+            return true;
+        }
+        self.next_door = None;
+        let choice = asks(world, p);
         let draft = self.drafts.entry(target).or_default();
-        let choice = world.pane(target).is_some_and(|t| asks(world, t));
         match k {
             _ if choice => {}
-            Key::Text(n) => *draft += n,
-            Key::Erase => *draft = draft.saturating_sub(1),
-            Key::Submit | Key::Clear | Key::Cancel => *draft = 0,
-            Key::Recall => *draft = (*draft).max(1),
+            Key::Text(n) => *draft = Draft { count: draft.count + n, typed: true },
+            Key::Recall => *draft = Draft { count: draft.count.max(1), typed: true },
+            Key::Erase => draft.count = draft.count.saturating_sub(1),
+            Key::Submit | Key::Clear | Key::Cancel => draft.count = 0,
             Key::Other => {}
         }
-        if target == p.id && (choice || k == Key::Submit) {
+        if choice || k == Key::Submit {
             self.answered = Some(now);
         }
         true
@@ -274,8 +298,13 @@ impl Flow {
 
     /// Whether a text that has not been sent holds FLOW here.
     pub fn drafting(&self, world: &World) -> bool {
-        let tab = self.current.and_then(|c| world.pane(c)).and_then(|p| world.tab(p.tab));
-        tab.is_some_and(|t| t.root.panes().iter().any(|p| self.drafts.get(p).is_some_and(|n| *n > 0)))
+        let Some((id, draft)) = self.current.and_then(|c| Some((c, self.drafts.get(&c)?))) else { return false };
+        // Not every Enter sends, and not every way to empty the line can be counted. What
+        // the line shows decides, if it can be read.
+        match world.screens.get(&id).and_then(|s| s.unsent()) {
+            Some(text) => text && draft.typed,
+            None => draft.count > 0,
+        }
     }
 
     /// Looks whether it is time to change the screen. `busy`: the human is in a dialog.
@@ -293,16 +322,24 @@ impl Flow {
             return next.map_or(Step::Stay, |p| self.by_itself(now, |f| f.open(p, now)));
         };
         let Some(p) = world.pane(current) else {
-            return if silent(SILENCE) { self.by_itself(now, |f| f.go_on(now, world)) } else { Step::Stay };
+            return if silent(SILENCE) { self.by_itself(now, |f| f.go_on(now, world, false)) } else { Step::Stay };
         };
         if is_waiting(p.status) {
             // A question that is newer than the last answer is still open.
             self.answered = self.answered.filter(|a| since(world, current).is_none_or(|s| s <= *a));
         }
-        let patience = if self.upcoming(world).is_some() { SILENCE } else { LINGER };
+        let settled = silent(SILENCE) && world.screens.get(&current).and_then(|s| s.unsent()) == Some(false);
+        if settled {
+            self.drafts.remove(&current);
+        }
+        let patience = match self.upcoming(world, false) {
+            _ if self.next_door.is_some() => NEIGHBOR,
+            Some(_) => SILENCE,
+            None => LINGER,
+        };
         if self.answered.is_some() && p.status == Status::Working && silent(patience) && !self.drafting(world) && !asks_already(world, p) {
             self.handled += 1;
-            return self.by_itself(now, |f| f.go_on(now, world));
+            return self.by_itself(now, |f| f.go_on(now, world, false));
         }
         Step::Stay
     }
@@ -322,9 +359,11 @@ impl Flow {
         tab(pane).is_some_and(|t| ours == Some(t) || world.tab(t).is_some_and(|t| t.viewers == 0))
     }
 
-    /// Who comes after the current one.
-    fn upcoming(&self, world: &World) -> Option<PaneId> {
-        self.queue(world).into_iter().find(|p| Some(*p) != self.current && self.is_free(world, *p))
+    /// Who comes after the current one. By request that may also be someone who is on
+    /// screen in another window, for want of others.
+    pub fn upcoming(&self, world: &World, by_request: bool) -> Option<PaneId> {
+        let others: Vec<PaneId> = self.queue(world).into_iter().filter(|p| Some(*p) != self.current).collect();
+        others.iter().find(|p| self.is_free(world, **p)).or(others.first().filter(|_| by_request)).copied()
     }
 
     /// On to the next one by request. Returns the pane that is dealt with by this, if any.
@@ -337,13 +376,16 @@ impl Flow {
         if settled.is_none() {
             self.delay(now, world);
         }
-        (self.go_on(now, world), settled)
+        if let Some(c) = self.current {
+            self.drafts.remove(&c);
+        }
+        (self.go_on(now, world, true), settled)
     }
 
     /// On to the next one; this one stays in line, at the end.
     pub fn later(&mut self, now: Instant, world: &World) -> Step {
         self.delay(now, world);
-        self.go_on(now, world)
+        self.go_on(now, world, true)
     }
 
     fn delay(&mut self, now: Instant, world: &World) {
@@ -372,15 +414,15 @@ impl Flow {
         }
     }
 
-    fn go_on(&mut self, now: Instant, world: &World) -> Step {
-        let next = self.upcoming(world);
+    fn go_on(&mut self, now: Instant, world: &World, by_request: bool) -> Step {
+        let next = self.upcoming(world, by_request);
         self.history.extend(self.current);
         let extra = self.history.len().saturating_sub(100);
         self.history.drain(..extra);
         match next {
             Some(p) => self.open(p, now),
             None => {
-                (self.current, self.answered, self.opened, self.moved, self.unseen) = (None, None, None, None, false);
+                (self.current, self.answered, self.opened, self.moved, self.unseen, self.next_door) = (None, None, None, None, false, None);
                 Step::Rest
             }
         }
@@ -388,6 +430,7 @@ impl Flow {
 
     fn open(&mut self, p: PaneId, now: Instant) -> Step {
         (self.current, self.answered, self.opened, self.moved, self.unseen, self.dropped) = (Some(p), None, Some(now), None, false, None);
+        (self.refused, self.next_door) = (false, None);
         Step::Open(p)
     }
 }
@@ -543,6 +586,60 @@ mod tests {
         assert_eq!(s.tick(), Step::Stay);
     }
 
+    /// Claude at work, with something in its input line.
+    fn typed(text: &str) -> crate::proto::ServerMsg {
+        let line = format!("❯ {text}");
+        let mut m = crate::client::world::fake_screen(1, 40, 10, &["● Reading…", "✻ Pondering…", "────────────", &line, "────────────", "  ? for shortcuts"]);
+        if let crate::proto::ServerMsg::Screen(u) = &mut m {
+            (u.cursor.x, u.cursor.y) = (2 + text.chars().count() as u16, 3);
+        }
+        m
+    }
+
+    #[test]
+    fn the_input_line_knows_better_than_the_count() {
+        let start = |line: &str| {
+            let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+            s.flow.start(s.now, &s.world);
+            s.wait(1000);
+            s.key();
+            s.becomes(1, Working);
+            s.press(Key::Text(6));
+            s.world.apply(&typed(line));
+            s
+        };
+        // An Enter that did not send anything: a line break, or a file picked from a list.
+        let mut s = start("two things:");
+        s.key();
+        s.wait(20_000);
+        assert_eq!(s.tick(), Step::Stay);
+        s.world.apply(&typed(""));
+        assert_eq!(s.tick(), Step::Open(2), "now it is gone");
+        // Emptied in a way that cannot be counted: a word at a time, or a pasted block.
+        let mut s = start("a word");
+        s.press(Key::Other);
+        s.world.apply(&typed(""));
+        s.wait(600);
+        assert_eq!(s.tick(), Step::Open(2));
+        // Text we have not seen being typed is no reason to stay.
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.world.apply(&typed("Try \"fix the tests\""));
+        assert_eq!(s.answer(1), Step::Open(2));
+    }
+
+    #[test]
+    fn next_gives_up_a_draft() {
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.wait(1500);
+        s.press(Key::Text(3));
+        s.flow.next(s.now, &s.world);
+        s.wait(1500);
+        s.flow.back(s.now, &s.world);
+        assert!(!s.flow.drafting(&s.world));
+    }
+
     #[test]
     fn one_key_answers_a_question() {
         // With a dialog that is recognized on screen, and with one only a hook told us of.
@@ -619,6 +716,24 @@ mod tests {
         assert!(!s.press(Key::Text(1)));
         s.wait(410);
         assert!(s.press(Key::Text(1)));
+        // Nor does it make Enter useless.
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.wait(420);
+        assert!(!s.press(Key::Text(1)));
+        s.wait(900);
+        assert!(s.key());
+        // Of the Enters after a long text, only the first belongs to it.
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.wait(300);
+        assert!(!s.press(Key::Text(9)));
+        s.wait(1500);
+        assert!(!s.key());
+        s.wait(200);
+        assert!(s.key());
     }
 
     #[test]
@@ -659,6 +774,35 @@ mod tests {
     }
 
     #[test]
+    fn a_second_try_is_meant() {
+        // Some questions want a text.
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.wait(6000);
+        assert!(!s.flow.commit(s.now, 4, &s.world));
+        s.wait(6000);
+        assert!(s.flow.commit(s.now, 4, &s.world));
+    }
+
+    #[test]
+    fn a_text_composed_in_phrases_is_dropped_as_a_whole() {
+        let mut s = Sim::new(&[(Done, 10), (Done, 5)]);
+        s.flow.start(s.now, &s.world);
+        s.answer(1);
+        s.wait(300);
+        s.flow.touch(s.now); // brushing against the mouse proves nothing
+        s.wait(900);
+        assert!(!s.flow.commit(s.now, 9, &s.world));
+        s.wait(1800);
+        assert!(!s.flow.commit(s.now, 8, &s.world), "the hands have hardly paused");
+        s.wait(900);
+        assert!(!s.key(), "and the Enter at its end");
+        s.wait(5000);
+        assert!(s.flow.commit(s.now, 8, &s.world));
+    }
+
+    #[test]
     fn the_guard_begins_when_the_screen_is_there() {
         let mut s = Sim::new(&[(Blocked, 10), (Blocked, 5)]);
         s.flow.start(s.now, &s.world);
@@ -690,10 +834,9 @@ mod tests {
         s.world.state.tabs[0].focus = 3;
         s.press(Key::Text(4));
         s.wait(5000);
-        assert_eq!(s.tick(), Step::Stay, "a command is being typed next door");
-        s.key();
-        s.wait(500);
-        assert_eq!(s.tick(), Step::Open(2));
+        assert_eq!(s.tick(), Step::Stay, "someone works next door");
+        s.wait(5000);
+        assert_eq!(s.tick(), Step::Open(2), "but not any more");
     }
 
     #[test]
@@ -864,9 +1007,11 @@ mod tests {
         s.world.state.tabs[0].viewers = 1;
         assert_eq!(s.flow.start(s.now, &s.world), Step::Open(2));
         s.world.state.tabs[1].viewers = 1; // that is us
-        s.wait(1500);
-        assert_eq!(s.flow.next(s.now, &s.world).0, Step::Rest);
+        assert_eq!(s.answer(2), Step::Stay, "never on its own");
+        s.becomes(2, Blocked);
         assert_eq!(s.queue().len(), 2, "but they are still in line");
+        s.wait(1500);
+        assert_eq!(s.flow.next(s.now, &s.world).0, Step::Open(1), "by request");
     }
 
     #[test]

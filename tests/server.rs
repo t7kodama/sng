@@ -411,12 +411,12 @@ fn peeking_does_not_mark_as_seen() {
     c.wait_status(p, Status::Idle);
 }
 
-/// Sends an instruction; returns who got it and who was left out.
-fn prompt(c: &mut Client, panes: Vec<PaneId>, text: &str) -> (Vec<PaneId>, Vec<PaneId>) {
+/// Sends an instruction; returns who got it, who has it unsent, and who was left out.
+fn prompt(c: &mut Client, panes: Vec<PaneId>, text: &str) -> [Vec<PaneId>; 3] {
     c.send(ClientMsg::Prompt { panes, text: text.into() });
     loop {
-        if let ServerMsg::Prompted { sent, left } = c.recv() {
-            return (sent, left);
+        if let ServerMsg::Prompted { sent, held, left } = c.recv() {
+            return [sent, held, left];
         }
     }
 }
@@ -428,7 +428,7 @@ fn prompt_is_pasted_and_submitted() {
     let p = spawn_finisher(&s, &mut c);
     let cat = c.spawn(&["cat"]);
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(prompt(&mut c, vec![p, cat], "go on"), (vec![p], vec![cat]), "to a shell, a text is a command");
+    assert_eq!(prompt(&mut c, vec![p, cat], "go on"), [vec![p], vec![], vec![cat]], "to a shell, a text is a command");
     c.wait_text(p, "heard [");
     let heard = c.screens[&p].iter().find(|l| l.contains("heard [")).unwrap().clone();
     assert!(heard.contains("200~go on") && heard.contains("201~"), "as a paste where that is understood: {heard}");
@@ -441,7 +441,7 @@ fn prompt_spares_agents_that_ask() {
     let p = spawn_finisher(&s, &mut c);
     c.type_in(p, "ask\r");
     c.wait_status(p, Status::Blocked);
-    assert_eq!(prompt(&mut c, vec![p, 999], "yes"), (vec![], vec![p, 999]));
+    assert_eq!(prompt(&mut c, vec![p, 999], "yes"), [vec![], vec![], vec![p, 999]]);
     std::thread::sleep(Duration::from_millis(400));
     c.send(ClientMsg::List);
     c.until("an answer to List", |c| c.pane(p).is_some_and(|p| p.status == Status::Blocked));
@@ -468,7 +468,7 @@ while :; do x=$(dd bs=64 count=1 2>/dev/null | tr '\r' 'E'); printf 'got [%s]\r\
     let mut c = s.client();
     let during = c.spawn(&[agent.to_str().unwrap(), "late"]);
     c.wait_text(during, "Working");
-    assert_eq!(prompt(&mut c, vec![during], "go on"), (vec![], vec![during]));
+    assert_eq!(prompt(&mut c, vec![during], "go on"), [vec![], vec![during], vec![]]);
     std::thread::sleep(Duration::from_millis(300));
     c.send(ClientMsg::List);
     c.until("the dialog", |c| c.pane(during).is_some_and(|p| p.status == Status::Blocked));
@@ -476,7 +476,7 @@ while :; do x=$(dd bs=64 count=1 2>/dev/null | tr '\r' 'E'); printf 'got [%s]\r\
 
     let before = c.spawn(&[agent.to_str().unwrap(), "early"]);
     c.wait_text(before, "Run rm -rf?"); // on screen, but not yet noted as a question
-    assert_eq!(prompt(&mut c, vec![before], "go on"), (vec![], vec![before]));
+    assert_eq!(prompt(&mut c, vec![before], "go on"), [vec![], vec![], vec![before]]);
     std::thread::sleep(Duration::from_millis(300));
     c.send(ClientMsg::List);
     c.wait_status(before, Status::Blocked);
@@ -501,6 +501,36 @@ fn clients_know_what_others_look_at() {
     c.until("back again", |c| viewers(c) == Some(1));
     drop(other);
     c.until("gone", |c| viewers(c) == Some(0));
+}
+
+#[test]
+fn going_back_and_forth_between_windows_leaves_hidden_agents_alone() {
+    let s = Server::start();
+    let mut a = s.client();
+    let p = a.spawn(&["sh", "-c", "n=0; trap 'n=$((n+1)); echo resized $n' WINCH; echo ready; while :; do sleep 0.05; done"]);
+    a.wait_text(p, "ready");
+    let mut b = s.client();
+    let view = |cols, away| ClientMsg::View { tab: None, cols, rows: 24, peek: false, away };
+    b.send(view(100, false));
+    std::thread::sleep(Duration::from_millis(700));
+    let count = |c: &mut Client| {
+        for _ in 0..8 {
+            c.send(ClientMsg::List);
+            while !matches!(c.recv(), ServerMsg::State(_)) {}
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        c.screens[&p].iter().filter(|l| l.contains("resized")).count()
+    };
+    let before = count(&mut a);
+    for _ in 0..4 {
+        b.send(view(100, true));
+        a.send(view(80, false));
+        std::thread::sleep(Duration::from_millis(500));
+        a.send(view(80, true));
+        b.send(view(100, false));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(count(&mut a), before, "{:?}", a.screens[&p]);
 }
 
 #[test]

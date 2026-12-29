@@ -23,6 +23,29 @@ impl Screen {
     pub fn text(&self) -> Vec<String> {
         self.lines.iter().map(|l| l.iter().filter(|c| c.ch != '\0').map(|c| c.ch).collect()).collect()
     }
+
+    /// Whether the input line of a coding agent holds a text that has not been sent.
+    /// `None` if there is no such line, or not one we know.
+    pub fn unsent(&self) -> Option<bool> {
+        let first = |y: usize| self.lines.get(y).and_then(|l| l.first()).map_or(' ', |c| c.ch);
+        // The cursor is there, even when it is hidden. What was sent looks alike, but
+        // something else follows it.
+        let at = self.cursor.y as usize;
+        let y = (0..=at).rev().find(|y| !first(*y).is_whitespace())?;
+        let known = match first(y) {
+            '❯' => y > 0 && first(y - 1) == '─', // Claude Code, between two rules
+            '›' => true,                         // Codex
+            _ => false,
+        };
+        if !known {
+            return None;
+        }
+        let blank = |y: &usize| self.lines.get(*y).is_none_or(|l| l.iter().all(|c| c.ch.is_whitespace() || c.ch == '\0'));
+        let rows = (y..self.lines.len()).take_while(|r| *r == y || (first(*r).is_whitespace() && (*r <= at || !blank(r))));
+        // Hints are dimmed; the cursor may sit on their first letter.
+        let typed = |c: &Cell| !c.ch.is_whitespace() && c.ch != '\0' && c.attrs & (attr::DIM | attr::REVERSE) == 0;
+        Some(rows.into_iter().any(|r| self.lines[r].iter().skip((r == y) as usize).any(typed)))
+    }
 }
 
 pub struct Activity {
@@ -191,6 +214,36 @@ fn trimmed(row: &[Cell]) -> Row {
 mod tests {
     use super::*;
     use crate::layout::Node;
+
+    #[test]
+    fn the_input_line_tells_whether_something_is_unsent() {
+        let screen = |lines: &[&str], cursor: (u16, u16), dim: std::ops::Range<usize>| {
+            let mut w = World::default();
+            let mut m = fake_screen(1, 40, 12, lines);
+            if let ServerMsg::Screen(u) = &mut m {
+                (u.cursor.x, u.cursor.y) = cursor;
+                for c in u.lines[cursor.1 as usize].1.iter_mut().take(dim.end).skip(dim.start) {
+                    c.attrs |= attr::DIM;
+                }
+            }
+            w.apply(&m);
+            w.screens.remove(&1).unwrap().unsent()
+        };
+        let rule = "──────────";
+        // As Claude Code and Codex draw them.
+        assert_eq!(screen(&["❯ ask me", "● ok", rule, "❯ ", rule, "  ? for shortcuts"], (2, 3), 0..0), Some(false));
+        assert_eq!(screen(&["❯ ask me", "● ok", rule, "❯ hello", rule], (7, 3), 0..0), Some(true));
+        assert_eq!(screen(&["● ok", rule, "❯ hello", "  二行目", rule], (8, 3), 0..0), Some(true));
+        assert_eq!(screen(&["● ok", rule, "❯ hello", "  ", rule], (2, 3), 0..0), Some(true));
+        assert_eq!(screen(&["● ok", rule, "❯ Try something", rule], (2, 2), 2..20), Some(false), "a hint is dimmed");
+        assert_eq!(screen(&["› hello", "• Working", "", "› Ask Codex to do anything", "", "  model"], (2, 3), 2..30), Some(false));
+        assert_eq!(screen(&["› hello", "• Working", "", "› and then", "", "  model"], (10, 3), 0..0), Some(true));
+        // No input line in sight, or not one we know.
+        assert_eq!(screen(&["❯ ask me", "● working"], (0, 2), 0..0), None);
+        assert_eq!(screen(&["$ ls"], (4, 0), 0..0), None);
+        assert_eq!(screen(&["› hello", "", "• Working"], (0, 5), 0..0), None);
+        assert_eq!(screen(&[], (0, 0), 0..0), None);
+    }
 
     #[test]
     fn screens_are_patched_row_by_row() {
