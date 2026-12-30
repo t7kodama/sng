@@ -3,7 +3,7 @@
 mod common;
 use common::terminal::*;
 use common::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PREFIX: &str = "\x02";
 
@@ -87,4 +87,63 @@ fn stopping_ends_everything() {
     // And a new one starts by itself, detached from this process.
     assert!(s.cli(&["new", "--", "cmd.exe", "/k"]).status.success());
     assert!(s.cli(&["stop"]).status.success());
+}
+
+/// FLOW with agents that only pretend. Needs `cargo build --workspace` and the path of the
+/// resulting actor.exe in SNG_ACTOR; without that there is nothing to do here.
+#[test]
+fn flow_leads_from_one_to_the_next() {
+    let Some(actor) = std::env::var_os("SNG_ACTOR") else {
+        println!("skipped: SNG_ACTOR is not set");
+        return;
+    };
+    let s = server("off");
+    let agent = s.path().join("claude.exe");
+    std::fs::copy(actor, &agent).unwrap();
+    let log = s.path().join("keys.log");
+    let add = |seed: &str, mood: &str| {
+        let mut c = s.command(&["new", "--name", &format!("agent{seed}"), "--", agent.to_str().unwrap()]);
+        let out = c.env("SEED", seed).env("MOOD", mood).env("KEYS", &log).env("SNG_BIN", BIN).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    for seed in ["1", "2", "3"] {
+        add(seed, "blocked");
+    }
+    add("4", "done");
+    let t = Terminal::open(&s, 130, 40);
+    let until = |what: &str, secs: u64, ok: &dyn Fn(&[String]) -> bool| {
+        let start = Instant::now();
+        while !ok(&t.screen()) {
+            assert!(start.elapsed() < Duration::from_secs(secs), "waiting for {what}:\n{}", t.screen().join("\n"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("everyone", 40, &|l| l[0].contains("BLOCKED 3") && l[0].contains("DONE 1"));
+    // What an agent wants came through its hooks, whole sentences and all.
+    assert!(t.screen().iter().any(|l| l.contains("Bash: ")), "{}", t.screen().join("\n"));
+    t.keys(" ");
+    let current = || {
+        let band = t.screen()[0].clone();
+        let at = band.find("FLOW").and_then(|i| band[i..].find("agent").map(|j| i + j))?;
+        Some(band[at..].chars().take(6).collect::<String>())
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for i in 0..4 {
+        until("the next one", 8, &|_| current().is_some_and(|c| !seen.contains(&c)));
+        seen.push(current().unwrap());
+        if i < 3 {
+            until("the question", 5, &|l| l.iter().any(|x| x.contains("Do you want to proceed?")));
+            std::thread::sleep(Duration::from_millis(800));
+            t.keys("1");
+        }
+    }
+    assert_eq!(seen[3], "agent4", "finished work comes after questions: {seen:?}");
+    std::thread::sleep(Duration::from_millis(3000));
+    t.keys("日本語で返事");
+    std::thread::sleep(Duration::from_millis(300));
+    t.keys("\r");
+    std::thread::sleep(Duration::from_millis(1000));
+    let told = std::fs::read_to_string(&log).unwrap();
+    let of = |seed: &str| told.lines().filter_map(|l| l.strip_prefix(&format!("{seed}|"))).collect::<String>();
+    assert_eq!([of("1"), of("2"), of("3"), of("4")], ["1", "1", "1", "日本語で返事\\r"], "{told}");
 }

@@ -24,8 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --workspace
       - run: cargo test --no-fail-fast
-      - run: cargo build --release
+        env:
+          SNG_ACTOR: ${{ github.workspace }}/target/debug/actor.exe # for the test of FLOW on Windows
+      - run: cargo build --release --workspace
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()
@@ -34,3 +37,4 @@ jobs:
           path: |
             target/release/sng
             target/release/sng.exe
+            target/release/actor.exe

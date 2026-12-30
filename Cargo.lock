@@ -109,6 +109,7 @@ name = "capture"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "crossterm",
  "fontdue",
  "png",
  "sng",

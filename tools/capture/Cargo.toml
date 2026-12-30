@@ -16,6 +16,7 @@ path = "src/actor.rs"
 [dependencies]
 sng = { path = "../.." }
 anyhow = "1"
+crossterm = "0.29"
 fontdue = "0.9"
 png = "0.17"
 

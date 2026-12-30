@@ -1,7 +1,10 @@
 //! Plays a coding agent, for filming and for tests by eye: looks like one on screen and
 //! reports through `sng hook` like one. It does no work whatsoever.
 //!
-//! actor [any arguments]   with ACT=claude|codex, SEED=n, MOOD=busy|blocked|done|calm
+//! actor [any arguments]   with ACT=claude|codex, SEED=n, MOOD=busy|blocked|done|calm|crew
+//!
+//! With KEYS=FILE it appends every key it receives to FILE, one line `SEED|key` each: what
+//! has reached whom can then be checked instead of guessed.
 use sng::gfx::rng::Rng;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -43,18 +46,25 @@ struct Actor {
 }
 
 fn main() {
-    let raw = Command::new("stty").args(["raw", "-echo"]).stdin(Stdio::inherit()).status();
-    let _ = raw;
+    let _ = crossterm::terminal::enable_raw_mode();
+    #[cfg(windows)]
+    let _ = crossterm::ansi_support::supports_ansi(); // turns escape sequences on
+    let seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut log = std::env::var_os("KEYS").and_then(|p| std::fs::OpenOptions::new().append(true).create(true).open(p).ok());
     let (tx, keys) = channel();
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
         while let Ok(n) = std::io::stdin().read(&mut buf) {
+            if let Some(f) = &mut log {
+                // In one piece, because all of them write to the same file.
+                let lines: String = String::from_utf8_lossy(&buf[..n]).chars().map(|c| format!("{seed}|{}\n", c.escape_debug())).collect();
+                let _ = f.write_all(lines.as_bytes());
+            }
             if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }
     });
-    let seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mood = std::env::var("MOOD").unwrap_or_default();
     let mut a = Actor { rng: Rng::new(seed), lines: Vec::new(), shown: Vec::new(), size: (80, 24), keys, codex: std::env::var("ACT").as_deref() == Ok("codex"), seed: seed as usize, start: Instant::now(), tokens: 800 };
     a.measure();
@@ -109,16 +119,13 @@ fn hook(json: &str) {
 
 impl Actor {
     fn measure(&mut self) {
-        if let Ok(o) = Command::new("stty").arg("size").stdin(Stdio::inherit()).output() {
-            let s = String::from_utf8_lossy(&o.stdout).to_string();
-            let mut it = s.split_whitespace().filter_map(|x| x.parse().ok());
-            if let (Some(h), Some(w)) = (it.next(), it.next()) {
-                if self.size != (w, h) {
-                    self.shown.clear();
-                    print!("\x1b[2J");
-                }
-                self.size = (w, h);
+        if let Ok((w, h)) = crossterm::terminal::size() {
+            let size = (w as usize, h as usize);
+            if self.size != size {
+                self.shown.clear();
+                print!("\x1b[2J");
             }
+            self.size = size;
         }
     }
 

@@ -74,7 +74,7 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
 /// What a session is about, as far as its title tells: with many sessions in the same
 /// folder, this is what tells them apart.
 pub fn topic(kind: &Kind, title: &str, cwd: &str) -> String {
-    let place = cwd.rsplit(['/', '\\']).next().unwrap_or_default();
+    let place = cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
     let plain = |s: &str| s.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '~' && c != '/').trim().to_string();
     let parts: Vec<String> = match kind {
         Kind::Codex => title.split(" | ").filter(|s| !s.contains("Action Required")).map(plain).collect(),
@@ -279,6 +279,9 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(t(Kind::Other, "~/web"), "");
         assert_eq!(t(Kind::Other, "me@host: ~/web"), "", "a shell prompt is not a topic");
         assert_eq!(t(Kind::Claude, ""), "");
+        // Windows reports folders with a backslash at the end.
+        assert_eq!(topic(&Kind::Claude, "✳ Fix src/auth", r"C:\work\web\"), "Fix src/auth");
+        assert_eq!(topic(&Kind::Other, r"C:\work\web", r"C:\work\web\"), "");
     }
 
     #[test]
