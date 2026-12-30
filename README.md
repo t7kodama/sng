@@ -159,7 +159,7 @@ cargo build --release --workspace
 tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # 模擬エージェントで撮影（要 ffmpeg）
 ```
 
-設計は [`docs/superpowers/specs`](docs/superpowers/specs) にあります。
+設計は [`docs/superpowers/specs`](docs/superpowers/specs)、Windows 実機での確認手順は [`docs/windows-test.md`](docs/windows-test.md) にあります。
 
 ## 謝辞
 
