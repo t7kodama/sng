@@ -4,6 +4,7 @@
 prefix = "ctrl+b"        # ターミナルの中で操作を始めるキー。2 度押しでそのまま送る
 next = "ctrl+]"          # FLOW で、答えずに次へ進むキー
 fx = "high"              # 演出の強さ: "off" "low" "high" "max"（トップ画面の f でも切り替え）
+auto_calm = true         # 体数が多くて場所が足りないとき、CPU が足りないときに、演出を休止して操作画面を優先する
 fps = 0                  # トップ画面の毎秒コマ数。0 は fx に応じて 15 / 30 / 60
 intro = true             # 起動時のオープニング
 lang = "auto"            # 操作説明の言語: "auto" "en" "ja"

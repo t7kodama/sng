@@ -11,6 +11,7 @@ use super::notify;
 use super::termview::{Act, FlowBand, TermView};
 use super::theme::{self, rgb};
 use super::top::{cards, Hit, Top};
+use super::top::calm::Why;
 use super::transition::Transition;
 use super::world::World;
 use super::lang::{self, tr};
@@ -85,6 +86,7 @@ struct Late {
 
 struct App {
     conn: Conn,
+    machine: super::machine::Machine,
     config: Config,
     prefix: (KeyCode, KeyModifiers),
     next: (KeyCode, KeyModifiers),
@@ -173,6 +175,7 @@ pub fn run(config: Config) -> Result<()> {
     let size = crossterm::terminal::size()?;
     let mut app = App {
         top: Top::new(config.fx),
+        machine: super::machine::Machine::default(),
         conn,
         config,
         prefix,
@@ -208,6 +211,7 @@ pub fn run(config: Config) -> Result<()> {
         dirty: true,
         quit: None,
     };
+    app.top.auto_calm = app.config.auto_calm;
     app.conn.send(&ClientMsg::Attach)?;
     app.tell_view()?;
     if app.config.intro {
@@ -428,7 +432,10 @@ impl App {
                 self.held = None;
             }
             if self.term.is_none() || self.transition.is_some() {
+                let before = self.top.paused();
+                self.top.cpu = self.machine.load(now);
                 self.top.update(dt.min(0.25), &self.world, self.size);
+                self.dirty |= self.top.paused() != before;
             }
             if writing || now < due || !(self.dirty || self.animated()) {
                 continue;
@@ -444,7 +451,7 @@ impl App {
                 panic!("injected");
             }
             // On a terminal that struggles, ignore ever larger color changes.
-            let tolerance = if self.term.is_some() && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
+            let tolerance = if (self.term.is_some() || !self.top.alive()) && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
             if self.flow.on() && self.term.is_some() && self.transition.is_none() {
                 self.shown.clone_from(&frame);
             }
@@ -459,7 +466,7 @@ impl App {
                 self.dirty = true;
             }
             drawn = now;
-            due = now + if self.term.is_some() || self.transition.is_some() { Duration::from_millis(8) } else { Duration::from_secs_f32(1.0 / self.config.frame_rate(self.top.fx())) };
+            due = now + if self.term.is_some() || self.transition.is_some() { Duration::from_millis(8) } else { Duration::from_secs_f32(1.0 / self.config.frame_rate(self.top.show())) };
             if !bytes.is_empty() {
                 self.arriving = settled && self.flow.unseen();
                 writing = frames.send(bytes).is_ok();
@@ -1027,6 +1034,11 @@ impl App {
             Fx::High => Fx::Max,
         };
         self.top.set_fx(next);
+        match self.top.paused() {
+            Some(Why::Crowded) => self.toast(tr("effects are paused: the agents need the room", "演出は休止中です（体数が多く、操作画面を優先しています）"), theme::CYAN),
+            Some(Why::Busy) => self.toast(tr("effects are paused: the machine is short of CPU", "演出は休止中です（CPU が足りないため）"), theme::CYAN),
+            None => {}
+        }
     }
 
     fn act(&mut self, a: Act) -> Result<()> {

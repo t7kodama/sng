@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod flow;
 pub mod keys;
 pub mod lang;
+pub mod machine;
 pub mod notify;
 pub mod termview;
 pub mod theme;

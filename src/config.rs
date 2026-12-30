@@ -57,6 +57,8 @@ pub struct Config {
     /// In FLOW: go on to the next one without an answer.
     pub next: String,
     pub fx: Fx,
+    /// Put the effects on hold while the cards need the room or the machine is short of CPU.
+    pub auto_calm: bool,
     /// Frames per second of the top screen. 0: 15, 30 or 60, depending on `fx`.
     pub fps: u32,
     pub colors: Colors,
@@ -85,6 +87,7 @@ impl Default for Config {
             prefix: "ctrl+b".into(),
             next: "ctrl+]".into(),
             fx: Fx::High,
+            auto_calm: true,
             fps: 0,
             colors: Colors::Auto,
             force_dark: false,

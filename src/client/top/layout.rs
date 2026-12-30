@@ -13,6 +13,18 @@ pub const QUEUE_ROWS: u16 = 7;
 /// Card sizes, best first.
 const SIZES: [(u16, u16); 7] = [(52, 15), (44, 12), (36, 9), (30, 7), (26, 5), (22, 4), (18, 3)];
 
+const SMALLEST: (u16, u16) = SIZES[6];
+
+/// Up to so many, a card may be no more than a name: the queue tells the rest.
+const CROWD: usize = 30;
+
+/// Whether the cards at the sides have become too small to say anything, although there
+/// would be room for more without the core.
+pub fn is_cramped(n: usize, area: Rect) -> bool {
+    let tall = |l: Layout| l.cards.first().map_or(0, |c| c.h);
+    n > CROWD && tall(arrange(n, area)) <= SMALLEST.1 && tall(fill(n, area)) > SMALLEST.1
+}
+
 /// Places up to a page of `n` cards. While they fit, they stay at the sides and leave the
 /// middle third to the core.
 pub fn arrange(n: usize, area: Rect) -> Layout {
@@ -24,7 +36,20 @@ pub fn arrange(n: usize, area: Rect) -> Layout {
             return beside(n, area, side, (w, h), cols);
         }
     }
-    let (w, h) = SIZES[4..].iter().copied().find(|(w, h)| grid(area, (*w, *h)).0 * grid(area, (*w, *h)).1 >= n).unwrap_or((18.min(area.w), 3.min(area.h)));
+    fill(n, area)
+}
+
+/// Gives a crowd all the room there is, in cards of equal size.
+pub fn fill(n: usize, area: Rect) -> Layout {
+    let (w, h) = (1..=area.w / SMALLEST.0)
+        .filter_map(|cols| {
+            let rows = (n as u16).div_ceil(cols).max(1);
+            let (w, h) = ((area.w / cols).min(SIZES[0].0), (area.h / rows).min(SIZES[2].1));
+            (h >= SMALLEST.1).then_some((w, h))
+        })
+        // What is left inside the frame.
+        .max_by_key(|(w, h)| ((w - 4) as u32 * (h - 2) as u32, *w))
+        .unwrap_or((SMALLEST.0.min(area.w), SMALLEST.1.min(area.h)));
     let (cols, rows) = grid(area, (w, h));
     let per_page = cols * rows;
     let free = area.w - (cols as u16 * w).min(area.w);
@@ -105,6 +130,18 @@ mod tests {
     fn fewer_agents_get_larger_cards() {
         let size = |n| arrange(n, Rect { x: 0, y: 2, w: 200, h: 50 }).cards[0].w;
         assert!(size(2) > size(10) && size(10) >= size(20));
+    }
+
+    #[test]
+    fn a_crowd_uses_all_the_room_there_is() {
+        let l = fill(100, Rect { x: 0, y: 2, w: 200, h: 45 });
+        assert_eq!(l.cards.len(), 100);
+        assert!(l.cards.iter().all(|c| c.h >= 4 && c.w >= 18), "{:?}", l.cards[0]);
+        let bottom = l.cards.iter().map(|c| c.y + c.h).max().unwrap();
+        assert!(bottom >= 40, "{bottom}");
+        // Too many even for the smallest: pages.
+        let l = fill(500, Rect { x: 0, y: 2, w: 200, h: 45 });
+        assert!(l.per_page == 11 * 15 && l.cards.len() == l.per_page && l.cards[0].h == 3);
     }
 
     #[test]

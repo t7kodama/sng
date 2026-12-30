@@ -1,4 +1,5 @@
 //! The top screen.
+pub mod calm;
 pub mod cards;
 pub mod flow;
 pub mod hole;
@@ -57,6 +58,16 @@ pub struct Ops {
 
 pub struct Top {
     pub ops: Ops,
+    /// Load of the machine, 0 to 1.
+    pub cpu: f32,
+    /// Put the show on hold when it is hidden or in the way.
+    pub auto_calm: bool,
+    calm: calm::Calm,
+    /// Share of the core that no card covers; none if the cards are in need of its room.
+    visible: f32,
+    /// For how many agents and which size that was worked out.
+    judged: (usize, (u16, u16)),
+    /// What the human has asked for.
     fx: Fx,
     selected: Option<PaneId>,
     page: usize,
@@ -95,11 +106,20 @@ fn floats(r: Rect) -> [f32; 4] {
 impl Top {
     pub fn new(fx: Fx) -> Top {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Top { ops: Ops::default(), fx, selected: None, page: 0, pages: 1, below: false, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
+        Top { ops: Ops::default(), cpu: 0.0, auto_calm: true, calm: calm::Calm::default(), visible: 1.0, judged: (0, (0, 0)), fx, selected: None, page: 0, pages: 1, below: false, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
     }
 
     pub fn fx(&self) -> Fx {
         self.fx
+    }
+
+    /// What is on right now, and why, if it is less than asked for.
+    pub fn show(&self) -> Fx {
+        if self.paused().is_some() { Fx::Off } else { self.fx }
+    }
+
+    pub fn paused(&self) -> Option<calm::Why> {
+        self.calm.why().filter(|_| self.auto_calm && self.fx != Fx::Off)
     }
 
     pub fn set_fx(&mut self, fx: Fx) {
@@ -108,7 +128,7 @@ impl Top {
 
     /// Whether the screen moves by itself.
     pub fn alive(&self) -> bool {
-        self.fx != Fx::Off
+        self.show() != Fx::Off
     }
 
     /// Plays the opening. The screen can be used all the while.
@@ -149,6 +169,10 @@ impl Top {
         let resized = size != self.size;
         self.size = size;
         self.place(world);
+        if self.scene.intro.is_none() {
+            self.calm.update(dt, self.visible, self.cpu);
+        }
+        let still = !self.alive();
         let mut newborn = Vec::new();
         for (i, (id, _, r)) in self.cards.iter().enumerate() {
             let m = self.moving.entry(*id).or_insert_with(|| {
@@ -157,7 +181,7 @@ impl Top {
             });
             m.age += dt;
             m.flash.0 = (m.flash.0 - dt * 1.4).max(0.0);
-            let pull = if resized || !(self.fx != Fx::Off) { 1.0 } else { 1.0 - (-dt * 9.0).exp() };
+            let pull = if resized || still { 1.0 } else { 1.0 - (-dt * 9.0).exp() };
             for (at, to) in m.at.iter_mut().zip(floats(*r)) {
                 *at += (to - *at) * pull;
                 if (to - *at).abs() < 0.3 {
@@ -183,7 +207,7 @@ impl Top {
             }
         }
         let now = self.positions();
-        self.scene.update(dt, self.fx, world, &now, size);
+        self.scene.update(dt, self.show(), world, &now, size);
     }
 
     fn positions(&self) -> Vec<(PaneId, Rect)> {
@@ -195,11 +219,21 @@ impl Top {
         let area = Rect { x: 0, y: HEADER.min(h), w, h: h.saturating_sub(HEADER + FOOTER) };
         let mut order: Vec<(usize, PaneId)> = world.order().into_iter().enumerate().map(|(i, id)| (i + 1, id)).collect();
         // Who waits must be on screen at any size: between the cards, or else below them.
-        let everyone = layout::arrange(order.len(), area);
-        let middle = middle_room(&everyone.cards, self.size, 96).is_some();
-        self.below = !middle && area.h >= layout::QUEUE_ROWS * 2;
-        let area = if self.below { Rect { h: area.h - layout::QUEUE_ROWS, ..area } } else { area };
-        let per_page = layout::arrange(order.len(), area).per_page.max(1);
+        let n = order.len();
+        let strip = |yes: bool| yes && area.h >= layout::QUEUE_ROWS * 2;
+        let above = |yes: bool| if yes { Rect { h: area.h - layout::QUEUE_ROWS, ..area } } else { area };
+        let below = strip(middle_room(&layout::arrange(n, area).cards, self.size, 96).is_none());
+        if self.judged != (n, self.size) {
+            self.judged = (n, self.size);
+            let usual = layout::arrange(n, above(below));
+            self.visible = if layout::is_cramped(n, above(below)) { 0.0 } else { core_in_view(&usual.cards, self.size) };
+        }
+        // Without the show, the middle belongs to the cards as well.
+        let crowd = self.paused() == Some(calm::Why::Crowded);
+        self.below = if crowd { strip(true) } else { below };
+        let area = above(self.below);
+        let arrange = if crowd { layout::fill } else { layout::arrange };
+        let per_page = arrange(n, area).per_page.max(1);
         self.pages = order.len().div_ceil(per_page).max(1);
         self.page = self.page.min(self.pages - 1);
         if self.pages > 1 {
@@ -207,7 +241,7 @@ impl Top {
             order.sort_by_key(|(_, id)| world.pane(*id).is_none_or(|p| p.status != Status::Blocked));
         }
         let page: Vec<_> = order.into_iter().skip(self.page * per_page).take(per_page).collect();
-        let rects = layout::arrange(page.len(), area).cards;
+        let rects = arrange(page.len(), area).cards;
         self.cards = page.into_iter().zip(rects).map(|((n, id), r)| (id, n, r)).collect();
     }
 
@@ -263,7 +297,7 @@ impl Top {
         b.fill(Style { bg: rgb(GROUND), ..Style::default() });
         if self.alive() {
             let now = self.positions();
-            self.scene.draw(self.fx, world, &now, b);
+            self.scene.draw(self.show(), world, &now, b);
         }
         for i in 0..self.cards.len() {
             self.draw_card(i, world, b);
@@ -375,7 +409,12 @@ impl Top {
                 Rect { x, y: y0, w, h: rows - bars }
             } else {
                 let h = layout::QUEUE_ROWS.min(b.h.saturating_sub(HEADER + FOOTER));
-                let y = y1 + 1 - h;
+                let y = match rects.iter().map(|r| r.y + r.h).max() {
+                    // Nothing else is there while the show is paused.
+                    Some(end) if self.below && self.paused().is_some() => (end + 1).min(y1 + 1 - h),
+                    _ => y1 + 1 - h,
+                };
+                let h = y1 + 1 - y;
                 let (x, w) = if self.below { gap(&rects, b.w, (y, y1), 120) } else { (1, b.w.saturating_sub(2)) };
                 Rect { x, y, w, h }
             };
@@ -390,7 +429,7 @@ impl Top {
         if rows >= 3 && w >= 24 && !world.state.panes.is_empty() {
             let bars = if rows >= 8 { 3 } else { rows.saturating_sub(3).min(2) };
             let log = (rows - bars - (bars > 0) as u16).min(8);
-            let calm = self.fx < Fx::High;
+            let calm = self.show() < Fx::High;
             self.scene.hud.draw_total(b, Rect { x, y: y1 - bars, w, h: bars });
             let mut rng = self.scene.rng.clone();
             self.scene.hud.draw_log(b, Rect { x, y: y1 - bars - (bars > 0) as u16 - log, w, h: log }, &mut rng, calm);
@@ -442,7 +481,7 @@ impl Top {
         let mut logo = "◉ SINGULARITY".to_string();
         // Now and then the name slips.
         let slip = (self.time * 0.21).fract();
-        if self.fx >= Fx::High && slip < 0.035 {
+        if self.show() >= Fx::High && slip < 0.035 {
             let mut rng = self.scene.rng.clone();
             logo = logo.chars().map(|c| if c != ' ' && rng.unit() < 0.35 { sky::random_glyph(&mut rng) } else { c }).collect();
         }
@@ -514,7 +553,8 @@ impl Top {
         if !world.state.panes.is_empty() {
             items.push((tr("x end", "x 終了").into(), Hit::End));
         }
-        items.push((format!("f {}:{}", tr("effects", "演出"), format!("{:?}", self.fx).to_lowercase()), Hit::Effects));
+        let paused = if self.paused().is_some() { tr(" (paused)", "（休止中）") } else { "" };
+        items.push((format!("f {}:{}{paused}", tr("effects", "演出"), format!("{:?}", self.fx).to_lowercase()), Hit::Effects));
         items.push((tr("? keys", "? 操作").into(), Hit::Help));
         items.push((tr("q leave", "q 離れる").into(), Hit::Leave));
         let mut x = 1;
@@ -577,6 +617,15 @@ fn gap(cards: &[Rect], screen: u16, (y0, y1): (u16, u16), max: u16) -> (u16, u16
     }
     let half = cx.saturating_sub(x0).min(x1.saturating_sub(cx)).min(max / 2);
     (cx - half, half * 2)
+}
+
+/// How much of the core and its disk the cards leave uncovered, 0 to 1.
+fn core_in_view(cards: &[Rect], (w, h): (u16, u16)) -> f32 {
+    let (cx, cy, shadow) = hole::Hole::geometry(w as usize, h as usize * 2);
+    let near = |x: u16, y: u16| ((x as f32 - cx) / 2.2).hypot(y as f32 * 2.0 - cy) < shadow * 1.8;
+    let spots = (0..h).flat_map(|y| (0..w).step_by(3).map(move |x| (x, y))).filter(|(x, y)| near(*x, *y));
+    let (all, free) = spots.fold((0, 0), |(all, free), (x, y)| (all + 1, free + !cards.iter().any(|c| c.contains(x, y)) as u32));
+    if all == 0 { 1.0 } else { free as f32 / all as f32 }
 }
 
 /// The rows between the core and the footer.
@@ -693,6 +742,74 @@ mod tests {
                 assert!(listed >= (n as usize).min(4), "{cols}x{rows} with {n} lists {listed}:\n{s}");
             }
         }
+    }
+
+    fn settled(fx: Fx, n: u32, size: (u16, u16)) -> (Top, Buffer) {
+        let w = world(n);
+        let mut t = Top::new(fx);
+        let mut b = Buffer::new(size.0, size.1);
+        for _ in 0..40 {
+            t.update(0.05, &w, size);
+            t.draw(&w, &mut b);
+        }
+        (t, b)
+    }
+
+    #[test]
+    fn the_show_goes_on_as_long_as_it_can_be_seen() {
+        for (n, size) in [(4, (200, 55)), (20, (200, 55)), (40, (200, 55)), (4, (120, 30)), (20, (120, 30)), (6, (80, 24))] {
+            let (t, _) = settled(Fx::High, n, size);
+            assert!(t.alive(), "{n} agents at {size:?}: {}", t.visible);
+        }
+        for (n, size) in [(60, (200, 55)), (100, (200, 55)), (300, (200, 55)), (40, (120, 30))] {
+            let (t, b) = settled(Fx::High, n, size);
+            assert!(!t.alive() && t.fx() == Fx::High, "{n} agents at {size:?}: {}", t.visible);
+            assert!(text(&b).contains("effects:high (paused)"), "{}", text(&b));
+        }
+    }
+
+    #[test]
+    fn cards_grow_into_the_room_of_the_show() {
+        let (t, b) = settled(Fx::High, 60, (200, 55));
+        assert!(t.cards.iter().all(|c| c.2.h >= 5 && c.2.w >= 18), "{:?}", t.cards[0].2);
+        assert!(text(&b).matches("Edit").count() >= 50, "what they do can be read:\n{}", text(&b));
+    }
+
+    #[test]
+    fn it_comes_back_when_the_crowd_has_left() {
+        let (mut t, mut b) = settled(Fx::High, 100, (200, 55));
+        let w = world(20);
+        for _ in 0..200 {
+            t.update(0.05, &w, (200, 55));
+        }
+        assert!(t.alive());
+        t.draw(&w, &mut b);
+        assert!(!text(&b).contains("paused"));
+    }
+
+    #[test]
+    fn the_queue_takes_the_room_the_show_has_left() {
+        let w = world(100);
+        let mut t = Top::new(Fx::High);
+        t.ops.queue = (1..=30).collect();
+        let mut b = Buffer::new(200, 55);
+        for _ in 0..40 {
+            t.update(0.05, &w, (200, 55));
+        }
+        t.draw(&w, &mut b);
+        let listed = t.zones.iter().filter(|z| z.0.h == 1 && matches!(z.1, Hit::Pane(_))).count();
+        assert!(listed >= 9, "{listed}\n{}", text(&b));
+    }
+
+    #[test]
+    fn it_can_be_told_to_go_on_regardless() {
+        let w = world(100);
+        let mut t = Top::new(Fx::High);
+        t.auto_calm = false;
+        for _ in 0..40 {
+            t.update(0.05, &w, (200, 55));
+        }
+        assert!(t.alive());
     }
 
     #[test]
