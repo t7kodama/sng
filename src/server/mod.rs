@@ -109,6 +109,8 @@ struct Slot {
     generation: u64,
     viewed_at: Instant,
     judged_at: Instant,
+    /// What the screen shows, and the generation it was read in.
+    verdict: Option<(u64, Option<Status>)>,
 }
 
 struct Client {
@@ -526,6 +528,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         generation: 0,
         viewed_at: now - PREVIEW,
         judged_at: now,
+        verdict: None,
     };
     core.slots.insert(id, slot);
     core.arrange(tab);
@@ -561,7 +564,7 @@ fn restart(shared: &Arc<Shared>, core: &mut Core, id: PaneId) -> Result<()> {
     let now = Instant::now();
     let status = if slot.info.kind == Kind::Other { Status::Shell } else { Status::Idle };
     (slot.pane, slot.run, slot.started, slot.tracker, slot.info.exit_code, slot.hinted) = (pane, run, now, Tracker::new(status, now), None, None);
-    (slot.generation, slot.view) = (0, None);
+    (slot.generation, slot.view, slot.verdict) = (0, None, None);
     for c in &mut core.clients {
         c.screens.remove(&id);
     }
@@ -889,7 +892,12 @@ impl Core {
             }
             if beat && slot.info.exit_code.is_none() && slot.info.kind != Kind::Other {
                 slot.judged_at = now;
-                let screen = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
+                // Most agents are at rest most of the time: read a screen only if it has changed.
+                let screen = match slot.verdict {
+                    Some((generation, screen)) if generation == emu.generation() => screen,
+                    _ => detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text()),
+                };
+                slot.verdict = Some((emu.generation(), screen));
                 let status = match (screen, slot.hinted) {
                     // Busy again, so the question is settled. The hook may have been faster
                     // than the screen, though.
@@ -1043,6 +1051,7 @@ impl Core {
             return;
         }
         slot.info.kind = kind.clone();
+        slot.verdict = None; // another agent, another way to read the same screen
         slot.talk = match kind {
             Kind::Claude => Some(resume::conversation("claude", &agent_argv)).filter(|t| *t != Conversation::None).unwrap_or(Conversation::Unsure),
             Kind::Codex => resume::conversation("codex", &agent_argv),
