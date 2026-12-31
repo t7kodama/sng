@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
-SINGULARITY — many AI coding agents, one terminal
+sng — many AI coding agents, one terminal
 
 usage:
   sng                                   open the screen; starts the server too
@@ -28,7 +28,7 @@ usage:
 inside, ctrl+b ? shows the keys.";
 
 const HELP_JA: &str = "\
-SINGULARITY — たくさんの AI エージェントを、1 つの端末で
+sng — たくさんの AI エージェントを、1 つの端末で
 
 使い方:
   sng                                   画面を開く（必要ならサーバーも起動）
@@ -78,7 +78,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
 
 fn open() -> Result<()> {
     if std::env::var_os("SNG_PANE").is_some() {
-        bail!(tr("this already is a terminal inside the singularity; ctrl+b space shows the top screen", "ここはすでに sng の中の端末です。ctrl+b space でトップ画面に移れます"));
+        bail!(tr("this already is a terminal inside sng; ctrl+b space shows the top screen", "ここはすでに sng の中の端末です。ctrl+b space でトップ画面に移れます"));
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!(tr("this needs a terminal; `sng help` lists commands that do not", "端末の中で実行してください。端末なしで使えるコマンドは `sng help` で見られます"));

@@ -322,7 +322,7 @@ impl TerminalGuard {
         let mut out = std::io::stdout();
         let keyboard = !cfg!(windows) && supports_keyboard_enhancement().unwrap_or(false);
         out.write_all(b"\x1b[22;2t")?; // remember the title
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetTitle("SINGULARITY"))?;
+        execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetTitle("sng"))?;
         if keyboard {
             execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         }

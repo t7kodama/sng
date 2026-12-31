@@ -1,4 +1,4 @@
-//! SINGULARITY: a terminal runtime for many AI coding agents at once.
+//! sng: a terminal runtime for many AI coding agents at once.
 pub mod cli;
 pub mod client;
 pub mod config;

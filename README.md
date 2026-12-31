@@ -1,9 +1,11 @@
-# SINGULARITY (`sng`)
+# sng
 
 **English** | [日本語](README.ja.md)
 
 Run many AI coding agents at once, and watch and control all of them from one terminal.
 On the top screen, everything your agents write falls into a black hole. Click a card, and you are in that agent's real terminal.
+
+I made it for my own work and share it as it is.
 
 ![The top screen with 20 agents](docs/media/top.png)
 
@@ -177,11 +179,12 @@ For Claude Code and Codex, sng reads the state from the terminal title and the b
 
 Claude Code sessions started by `sng` get hooks for that session through `--settings`, so that sng knows about tools and subagents. **Your own Claude settings are not changed.** To do without, set `claude_hooks = false`.
 
-The "SINGULARITY INDEX" is part of the show: a gauge made from the number of agents at work and their output. It does not measure intelligence.
+The word "SINGULARITY" on the screen is part of the show, and so is the "SINGULARITY INDEX": a gauge made from the number of agents at work and their output. It does not measure intelligence. The program is called `sng` and has nothing to do with products named Singularity.
 
 ## Good to know
 
 - **How well it is tested:** on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
+- Debian and Ubuntu have a package `sng`, a tool for PNG images, whose command has the same name
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
 - On Windows, some terminals do not pass on `shift+enter`
