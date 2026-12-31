@@ -32,8 +32,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Shortest time between two rounds of the pump.
-const ROUND: Duration = Duration::from_millis(8);
+/// Shortest time between two rounds of the pump. While others are busy, an echo waits for it.
+const ROUND: Duration = Duration::from_millis(4);
 /// Panes nobody is looking into are refreshed this often.
 const PREVIEW: Duration = Duration::from_millis(66);
 const BEAT: Duration = Duration::from_millis(100);
