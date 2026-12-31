@@ -210,6 +210,10 @@ tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # �
 
 設計は [`docs/superpowers/specs`](docs/superpowers/specs)、Windows 実機での確認手順は [`docs/windows-test.md`](docs/windows-test.md) にあります。
 
+## 謝辞
+
+機能の構成と、Claude Code / Codex の状態を見分ける手がかりは [herdr](https://github.com/herdrdev/herdr)（Apache-2.0）から学びました。
+
 ## ライセンス
 
 [MIT](LICENSE)

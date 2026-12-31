@@ -210,6 +210,10 @@ LANG=en_US.UTF-8 tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp
 
 The design notes in [`docs/superpowers/specs`](docs/superpowers/specs) and the steps for a test on a real Windows machine in [`docs/windows-test.md`](docs/windows-test.md) are in Japanese.
 
+## Thanks
+
+The set of features, and the clues that tell what Claude Code and Codex are doing, were learned from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
+
 ## License
 
 [MIT](LICENSE)
