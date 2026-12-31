@@ -245,6 +245,9 @@ pub enum ClientMsg {
     Seen { pane: PaneId },
     List,
     Hook { pane: PaneId, event: HookEvent },
+    // New messages go to the end: a server that does not know them only hangs up on them.
+    /// The conversation a Claude is having, or none after it has been cleared.
+    Conversation { pane: PaneId, id: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

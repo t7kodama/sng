@@ -89,6 +89,28 @@ fn stopping_ends_everything() {
     assert!(s.cli(&["stop"]).status.success());
 }
 
+#[test]
+fn everything_comes_back_after_a_stop() {
+    let mut s = server("off");
+    let t = Terminal::open(&s, 111, 32);
+    t.wait_text("AGENTS 0");
+    assert!(s.cli(&["new", "--name", "left", "--", "cmd.exe", "/k"]).status.success());
+    t.wait_text("AGENTS 1");
+    t.keys("1");
+    t.wait_text("left");
+    t.keys(&format!("{PREFIX}%"));
+    t.wait_text("Shell");
+    t.keys("3");
+    t.wait("the right half", |l| l.iter().any(|x| x.split('│').nth(1).is_some_and(|r| r.starts_with("$>"))));
+    assert!(s.cli(&["stop"]).status.success());
+    s.child.take().unwrap().wait().unwrap();
+    s.begin();
+    let t = Terminal::open(&s, 111, 32);
+    t.wait_text("AGENTS 2");
+    t.keys("1");
+    t.wait("both halves", |l| l[0].contains("left") && l.iter().any(|x| x.contains('│')));
+}
+
 /// FLOW with agents that only pretend. Needs `cargo build --workspace` and the path of the
 /// resulting actor.exe in SNG_ACTOR; without that there is nothing to do here.
 #[test]

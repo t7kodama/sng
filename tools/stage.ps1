@@ -19,7 +19,7 @@ $env:SNG_DIR = Join-Path $dir "run"
 $env:SNG_CONFIG = Join-Path $dir "config.toml"
 $env:SNG_BIN = $Sng
 
-if (Test-Path $env:SNG_DIR) { & $Sng stop }
+if (Test-Path $env:SNG_DIR) { & $Sng stop --forget }
 if ($Stop) { return }
 
 New-Item -ItemType Directory -Force (Join-Path $dir "bin") | Out-Null

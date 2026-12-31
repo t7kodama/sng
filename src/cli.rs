@@ -1,7 +1,9 @@
 //! The command line.
+use crate::client::lang::{self, tr};
 use crate::client::{self, conn::Conn};
 use crate::config::Config;
 use crate::proto::*;
+use crate::server::{keep, saved};
 use crate::{hooks, paths, server, transport};
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{IsTerminal, Read};
@@ -17,7 +19,8 @@ usage:
                                         start an agent in the background; no CMD: a shell
   sng ls                                list what is running
   sng kill ID|NAME                      end one
-  sng stop                              end everything, server included
+  sng stop [--forget]                   end everything, server included; the next `sng`
+                                        brings it back, unless told to forget it
   sng import herdr [--dry-run] [--session NAME] [--agents-only] [--yes]
                                         move in from herdr: tabs, folders, conversations
   sng help | version
@@ -31,7 +34,7 @@ pub fn main(args: Vec<String>) -> Result<()> {
         Some("new") => new(rest),
         Some("ls" | "list") => list(),
         Some("kill") => kill(rest),
-        Some("stop") => stop(),
+        Some("stop") => stop(rest.iter().any(|a| a == "--forget")),
         Some("import") if rest.first().is_some_and(|w| w == "herdr") => crate::herdr::import(&rest[1..]),
         Some("import") => bail!("from where? `sng import herdr`"),
         Some("server") => server::run(paths::runtime(), paths::config_file()),
@@ -106,6 +109,7 @@ fn state(conn: &mut Conn) -> Result<State> {
 fn list() -> Result<()> {
     let Ok(mut conn) = Conn::open(&paths::runtime()) else {
         println!("nothing is running");
+        remembered();
         return Ok(());
     };
     let state = state(&mut conn)?;
@@ -144,11 +148,31 @@ fn kill(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn stop() -> Result<()> {
+/// Says what the next `sng` will bring back.
+fn remembered() {
+    let config = Config::load(&paths::config_file()).unwrap_or_default();
+    lang::set(config.lang);
+    let n = saved::load(&paths::runtime()).panes();
+    if config.restore && n > 0 {
+        println!("{}", tr("{} terminals are remembered; `sng` brings them back (`sng stop --forget` does not)", "端末 {} 個を記録しています。`sng` を開くと再開します（忘れるには `sng stop --forget`）").replace("{}", &n.to_string()));
+    }
+}
+
+fn stop(forget: bool) -> Result<()> {
     let dir = paths::runtime();
     if !transport::alive(&dir) {
         println!("nothing is running");
+        if forget {
+            saved::forget(&dir);
+        }
+        remembered();
         return Ok(());
+    }
+    if !forget && !saved::file(&dir).exists() && Config::load(&paths::config_file()).unwrap_or_default().restore {
+        // An older server keeps no record. It is replaced by a newer one if that does.
+        if let Ok(state) = Conn::open(&dir).and_then(|mut c| state(&mut c)) {
+            let _ = saved::store(&dir, &serde_json::to_string_pretty(&keep::from_state(&state))?);
+        }
     }
     let mut stream = transport::connect(&dir).context("the server does not answer")?;
     // No handshake, so this also ends a server of another version.
@@ -161,6 +185,10 @@ fn stop() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    if forget {
+        saved::forget(&dir);
+    }
+    remembered();
     Ok(())
 }
 
@@ -168,7 +196,13 @@ fn hook() -> Option<()> {
     let pane = std::env::var("SNG_PANE").ok()?.parse().ok()?;
     let mut payload = String::new();
     std::io::stdin().take(8 << 20).read_to_string(&mut payload).ok()?;
-    let event = hooks::parse(&payload)?;
+    let (event, talk) = (hooks::parse(&payload), hooks::conversation(&payload));
+    if event.is_none() && talk.is_none() {
+        return None;
+    }
     let mut conn = Conn::open(&paths::runtime()).ok()?;
-    conn.send(&ClientMsg::Hook { pane, event }).ok()
+    if let Some(event) = event {
+        conn.send(&ClientMsg::Hook { pane, event }).ok()?;
+    }
+    conn.send(&ClientMsg::Conversation { pane, id: talk? }).ok()
 }

@@ -8,6 +8,7 @@ use crate::gfx::buffer::{fit, width};
 use crate::layout::Dir;
 use crate::paths;
 use crate::proto::*;
+use crate::resume::{resume, without_id};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -308,42 +309,6 @@ struct PlannedTab {
     root: Plan,
     focus: Option<u32>,
     zoomed: bool,
-}
-
-/// The command that continues a conversation, as each agent wants it.
-fn resume(agent: &str, id: &str) -> Option<Vec<String>> {
-    // It becomes an argument: never let it pass for an option.
-    if id.is_empty() || id.len() > 4096 || id.starts_with('-') || id.chars().any(char::is_control) {
-        return None;
-    }
-    let argv = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect());
-    match agent {
-        "claude" | "devin" | "droid" | "hermes" | "qodercli" | "qwen" | "grok" => argv(&[agent, "--resume", id]),
-        "codex" => argv(&["codex", "resume", id]),
-        "copilot" | "omp" => argv(&[agent, &format!("--resume={id}")]),
-        "kimi" | "pi" | "opencode" | "kilo" => argv(&[agent, "--session", id]),
-        "mastracode" => argv(&["mastracode", "--thread", id]),
-        "cursor" => argv(&[if cfg!(windows) { "cursor-agent.cmd" } else { "cursor-agent" }, "--resume", id]),
-        "agy" => argv(&["agy", "--conversation", id]),
-        "letta" => match id.strip_prefix("default:") {
-            Some("") => None,
-            Some(agent) => argv(&["letta", "--conversation", "default", "--agent", agent]),
-            None => argv(&["letta", "--conversation", id]),
-        },
-        _ => None,
-    }
-}
-
-/// What to run when the agent is known, but not its conversation.
-fn without_id(agent: &str, alone: bool) -> Option<Vec<String>> {
-    let argv = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect());
-    match (agent, alone) {
-        ("claude", true) => argv(&["claude", "--continue"]),
-        ("claude", false) => argv(&["claude", "--resume"]),
-        ("codex", true) => argv(&["codex", "resume", "--last"]),
-        ("codex", false) => argv(&["codex", "resume"]),
-        _ => None,
-    }
 }
 
 /// A command from herdr's file, if it is the harmless kind herdr itself would run.
@@ -658,7 +623,7 @@ fn run(o: &Options) -> Result<()> {
     for f in &failed {
         println!("  ! {f}");
     }
-    println!("{}", tr("To go back: `sng stop`, then `herdr`. Do not run both: herdr would open the same conversations again.", "元に戻すには `sng stop` のあと `herdr`。両方を同時に使わないでください（herdr が同じ会話を開きます）。"));
+    println!("{}", tr("To go back: `sng stop --forget`, then `herdr`. Do not run both: herdr would open the same conversations again.", "元に戻すには `sng stop --forget` のあと `herdr`。両方を同時に使わないでください（herdr が同じ会話を開きます）。"));
     Ok(())
 }
 
@@ -902,12 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_from_the_file_becomes_an_option_or_a_path() {
-        assert_eq!(resume("claude", "--dangerously-skip-permissions"), None);
-        assert_eq!(resume("claude", "a\nb"), None);
-        assert_eq!(resume("claude", ""), None);
-        assert_eq!(resume("rm", "x"), None);
-        assert_eq!(resume("letta", "default:ag").unwrap(), ["letta", "--conversation", "default", "--agent", "ag"]);
+    fn nothing_from_the_file_becomes_a_path() {
         let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
         assert!(is_plain(&v("prime-agent --resume a")));
         assert!(!is_plain(&v("/tmp/evil --resume a")) && !is_plain(&v("-x")) && !is_plain(&[]) && !is_plain(&["a".into(), "b\u{1b}".into()]));

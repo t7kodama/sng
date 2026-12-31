@@ -89,6 +89,18 @@ pub fn parse(payload: &str) -> Option<HookEvent> {
     })
 }
 
+/// Which conversation a hook speaks of: `Some(None)` if it has just been thrown away.
+/// Only events that come after something has been said count; before that there is nothing
+/// to go back to.
+pub fn conversation(payload: &str) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    match v["hook_event_name"].as_str()? {
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PermissionRequest" | "Stop" => Some(Some(v["session_id"].as_str()?.to_string())),
+        "SessionEnd" if v["reason"] == "clear" => Some(None),
+        _ => None,
+    }
+}
+
 /// What a tool call asks of the human.
 fn request(v: &serde_json::Value) -> String {
     let input = &v["tool_input"];
@@ -260,6 +272,16 @@ mod tests {
         assert_eq!(gist(""), "");
         assert!(gist(&"長い".repeat(500)).chars().count() <= 160);
         assert!(!gist("a\u{1b}[31mb").contains('\u{1b}'));
+    }
+
+    #[test]
+    fn hooks_name_the_conversation() {
+        let c = |s: &str| conversation(s);
+        assert_eq!(c(r#"{"hook_event_name":"UserPromptSubmit","session_id":"a"}"#), Some(Some("a".into())));
+        assert_eq!(c(r#"{"hook_event_name":"SessionStart","session_id":"a"}"#), None, "nothing has been said yet");
+        assert_eq!(c(r#"{"hook_event_name":"SessionEnd","session_id":"a","reason":"clear"}"#), Some(None));
+        assert_eq!(c(r#"{"hook_event_name":"SessionEnd","session_id":"a","reason":"other"}"#), None);
+        assert_eq!(c("x"), None);
     }
 
     #[test]

@@ -136,7 +136,7 @@ wt.exe -w new cmd /k "$W\real.cmd"
 | 6-8 | 作業中に `esc` | 中断され、○ か ◆ になる |
 | 6-9 | `settings.json` のハッシュをもう一度 | 変わっていない |
 
-最後に `& "$W\real.cmd" stop`。
+最後に `& "$W\real.cmd" stop --forget`。
 
 ## 7. 負荷
 
@@ -150,7 +150,7 @@ powershell -ExecutionPolicy Bypass -File "$W\sng\tools\stage.ps1" -Count 20     
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$W\sng\tools\stage.ps1" -Stop
-& "$W\real.cmd" stop
+& "$W\real.cmd" stop --forget
 Get-Process | Where-Object { $_.Path -like "*sng-stage*" -or $_.Path -like "*sng-test*" }   # 何も残らない
 ```
 

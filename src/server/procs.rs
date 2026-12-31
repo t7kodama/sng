@@ -14,6 +14,10 @@ pub struct Usage {
     pub mem: u64,
     /// Where the agent works; without an agent, where the root process is.
     pub cwd: Option<std::path::PathBuf>,
+    /// When the root process started, in seconds since 1970.
+    pub started: Option<u64>,
+    /// The command line of the agent, and when it was started.
+    pub agent: Option<(Vec<String>, u64)>,
 }
 
 pub struct Scanner {
@@ -47,6 +51,7 @@ impl Scanner {
                     usage.processes += 1;
                     usage.cpu += p.cpu_usage();
                     usage.mem += p.memory();
+                    usage.started.get_or_insert(p.start_time());
                     if usage.cwd.is_none() {
                         usage.cwd = p.cwd().map(|c| c.to_path_buf());
                     }
@@ -54,6 +59,7 @@ impl Scanner {
                         let argv: Vec<String> = p.cmd().iter().map(|s| s.to_string_lossy().into_owned()).collect();
                         usage.kind = kind_of_command(&argv).or_else(|| kind_of_command(&[p.name().to_string_lossy().into_owned()]));
                         if usage.kind.is_some() {
+                            usage.agent = Some((argv, p.start_time()));
                             usage.cwd = p.cwd().map(|c| c.to_path_buf()).or(usage.cwd);
                         }
                     }

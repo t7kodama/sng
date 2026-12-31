@@ -74,6 +74,8 @@ pub struct Config {
     pub clipboard: bool,
     /// Pass hooks to Claude Code sessions started here, for exact tool and subagent data.
     pub claude_hooks: bool,
+    /// After a stop or a crash, start the agents again with their conversations.
+    pub restore: bool,
     /// Command line of the default shell; empty means the system's.
     pub shell: Vec<String>,
     pub scrollback: usize,
@@ -96,6 +98,7 @@ impl Default for Config {
             notify: Notify::Desktop,
             clipboard: true,
             claude_hooks: true,
+            restore: true,
             shell: Vec::new(),
             scrollback: 10_000,
             agents: vec![preset("Claude Code", &["claude"]), preset("Codex", &["codex"]), preset("Shell", &[])],

@@ -4,16 +4,20 @@
 //! it, so a flooding pane cannot hold up the others. A single pump thread looks at what
 //! changed and sends each client the newest state; a client that reads slowly skips
 //! intermediate screens instead of piling them up.
+pub mod codex;
 pub mod detect;
 pub mod emulator;
+pub mod keep;
 pub mod pane;
 pub mod procs;
+pub mod saved;
 pub mod status;
 
 use crate::config::Config;
 use crate::hooks::{self, HookEvent};
 use crate::layout::Rect;
 use crate::proto::*;
+use crate::resume::{self, Conversation};
 use crate::transport::{self, Listener, Stream};
 use anyhow::{anyhow, bail, Result};
 use emulator::View;
@@ -40,6 +44,8 @@ const HINT_LEAD: Duration = Duration::from_millis(1500);
 const QUEUE: usize = 64;
 
 struct Shared {
+    /// Always locked before `core`.
+    keeper: Mutex<keep::Keeper>,
     core: Mutex<Core>,
     wake: Condvar,
     woken: Mutex<bool>,
@@ -61,6 +67,15 @@ struct Core {
     /// window edge would make every agent redraw all the time.
     settle_at: Option<Instant>,
     stopping: bool,
+    /// Tabs from the time before, until someone opens the screen.
+    waiting: Vec<saved::Tab>,
+    restoring: bool,
+    /// The tab that is being put together from the first of those.
+    building: Option<TabId>,
+    /// Could not be started; tried again next time.
+    kept: Vec<saved::Tab>,
+    /// When something first and last ended without the human's doing.
+    ended: Option<(Instant, Instant)>,
 }
 
 struct Slot {
@@ -74,6 +89,14 @@ struct Slot {
     /// Named by us rather than by the user.
     auto_name: bool,
     default_shell: bool,
+    /// The conversation an agent is having, as far as anybody has told us.
+    talk: Conversation,
+    /// When its process was started, and the agent inside it if that is another one.
+    process_start: Option<u64>,
+    agent_start: Option<u64>,
+    agent_argv: Vec<String>,
+    /// When it was seen to begin working, lately.
+    turns: Vec<u64>,
     /// What hooks last said, for screens that say nothing.
     hinted: Option<Status>,
     hinted_at: Instant,
@@ -120,8 +143,12 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
     let listener = transport::bind(&dir, transport::default_kind(&dir))?;
     let _ = std::env::set_current_dir(crate::paths::home());
 
+    let config = Config::load(&config_file).unwrap_or_default();
+    crate::client::lang::set(config.lang);
+    let waiting = if config.restore { keep::recall(&dir) } else { Vec::new() };
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core { slots: BTreeMap::new(), tabs: Vec::new(), clients: Vec::new(), next_id: 1, version: 1, area: (80, 24), settle_at: None, stopping: false }),
+        keeper: Mutex::new(keep::Keeper::new(config.restore)),
+        core: Mutex::new(Core { slots: BTreeMap::new(), tabs: Vec::new(), clients: Vec::new(), next_id: 1, version: 1, area: (80, 24), settle_at: None, stopping: false, waiting, restoring: false, building: None, kept: Vec::new(), ended: None }),
         wake: Condvar::new(),
         woken: Mutex::new(false),
         dir,
@@ -137,6 +164,7 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
         thread::Builder::new().name("scan".into()).spawn(move || scan(shared))?;
     }
     pump(&shared);
+    keep::finish(&shared);
     shutdown(&shared);
     drop(lock);
     Ok(())
@@ -247,6 +275,10 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
         ClientMsg::Attach => {
             if let Some(c) = core.client(client) {
                 c.attached = true;
+            }
+            if !core.waiting.is_empty() && !std::mem::replace(&mut core.restoring, true) {
+                let shared = shared.clone();
+                thread::Builder::new().name("restore".into()).spawn(move || keep::restore(shared))?;
             }
         }
         ClientMsg::View { tab, cols, rows, peek, away } => {
@@ -359,6 +391,9 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
             return Ok(Some(ServerMsg::State(core.state())));
         }
         ClientMsg::Hook { pane, event } => core.hook(pane, event)?,
+        ClientMsg::Conversation { pane, id } => {
+            core.slot(pane)?.talk = id.map_or(Conversation::None, Conversation::Known);
+        }
         ClientMsg::Stop => {
             core.stopping = true;
             return Ok(Some(ServerMsg::Ok));
@@ -441,7 +476,19 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         cpu: 0.0,
         mem: 0,
     };
+    let talk = match (&info.kind, resume::conversation("claude", &info.argv)) {
+        // Without our hooks nobody would tell us that something has been said.
+        (Kind::Claude, Conversation::None) if launch.argv == info.argv => Conversation::Unsure,
+        (Kind::Claude, talk) => talk,
+        (Kind::Codex, _) => resume::conversation("codex", &info.argv),
+        _ => Conversation::None,
+    };
     let slot = Slot {
+        talk,
+        process_start: None,
+        agent_start: None,
+        agent_argv: Vec::new(),
+        turns: Vec::new(),
         info,
         pane,
         launch,
@@ -601,6 +648,8 @@ impl Core {
         slot.info.subagents.clear();
         slot.tracker.set(Status::Exited, Instant::now());
         self.version += 1;
+        let now = Instant::now();
+        self.ended = Some((self.ended.map_or(now, |e| e.0), now));
         let slot = &self.slots[&id];
         let ordinary = slot.default_shell || slot.info.kind != Kind::Other;
         self.broadcast(id, Event::Exited { code });
@@ -830,6 +879,12 @@ impl Core {
                 drop(emu);
                 if slot.tracker.observe(status, seen, now) {
                     self.version += 1;
+                    if slot.tracker.status() == Status::Working {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                        slot.turns.push(now);
+                        let old = slot.turns.len().saturating_sub(40);
+                        slot.turns.drain(..old);
+                    }
                     match slot.tracker.status() {
                         Status::Blocked => events.push((id, Event::Blocked)),
                         Status::Done => events.push((id, Event::Done)),
@@ -928,12 +983,16 @@ fn scan(shared: Arc<Shared>) {
         };
         if !roots.is_empty() {
             let usage = scanner.scan(&roots);
-            let mut core = shared.core.lock();
-            for (id, u) in usage {
-                core.apply_usage(id, u);
+            {
+                let mut core = shared.core.lock();
+                for (id, u) in usage {
+                    core.apply_usage(id, u);
+                }
+                core.version += 1;
             }
-            core.version += 1;
+            keep::follow_codex(&shared);
         }
+        keep::keep(&shared);
         // Look again soon after something started; agents take a moment to appear.
         let young = shared.core.lock().slots.values().any(|s| s.started.elapsed() < Duration::from_secs(5));
         thread::sleep(if young { SCAN / 3 } else { SCAN });
@@ -944,6 +1003,10 @@ impl Core {
     fn apply_usage(&mut self, id: PaneId, u: procs::Usage) {
         let Some(slot) = self.slots.get_mut(&id).filter(|s| s.info.exit_code.is_none()) else { return };
         (slot.info.cpu, slot.info.mem) = (u.cpu, u.mem);
+        slot.process_start = u.started;
+        slot.agent_start = u.agent.as_ref().map(|a| a.1);
+        let agent_argv = u.agent.map(|a| a.0).unwrap_or_default();
+        slot.agent_argv = agent_argv.clone();
         if let Some(cwd) = u.cwd.filter(|c| !c.as_os_str().is_empty()) {
             slot.info.cwd = cwd.to_string_lossy().into_owned();
         }
@@ -954,6 +1017,11 @@ impl Core {
             return;
         }
         slot.info.kind = kind.clone();
+        slot.talk = match kind {
+            Kind::Claude => Some(resume::conversation("claude", &agent_argv)).filter(|t| *t != Conversation::None).unwrap_or(Conversation::Unsure),
+            Kind::Codex => resume::conversation("codex", &agent_argv),
+            Kind::Other => Conversation::None,
+        };
         slot.hinted = None;
         slot.info.tool = None;
         slot.info.subagents.clear();

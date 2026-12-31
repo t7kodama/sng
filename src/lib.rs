@@ -8,5 +8,6 @@ pub mod hooks;
 pub mod layout;
 pub mod paths;
 pub mod proto;
+pub mod resume;
 pub mod server;
 pub mod transport;

@@ -26,13 +26,19 @@ impl Server {
     pub fn with(envs: &[(&str, &str)], config: &str) -> Server {
         let mut s = Server { dir: tempfile::tempdir().unwrap(), child: None, envs: envs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
         std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
+        s.begin();
+        s
+    }
+
+    /// Starts the server, again if need be.
+    pub fn begin(&mut self) {
+        let s = self;
         s.child = Some(s.command(&["server"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
         let start = Instant::now();
         while !transport::alive(s.path()) || transport::connect(s.path()).is_err() {
             assert!(start.elapsed() < Duration::from_secs(5), "server did not come up");
             std::thread::sleep(Duration::from_millis(10));
         }
-        s
     }
 
     pub fn path(&self) -> &Path {
