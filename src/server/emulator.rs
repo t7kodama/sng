@@ -194,12 +194,10 @@ impl Emulator {
         let (cols, rows) = (grid.columns(), grid.screen_lines());
         let lines = (0..rows)
             .map(|y| {
-                let row = &grid[Line(y as i32 - offset as i32)];
-                let mut out: Row = (0..cols).map(|x| convert(&row[Column(x)])).collect();
+                let row = &grid[Line(y as i32 - offset as i32)][Column(0)..Column(cols)];
                 let blank = Cell::default();
-                let keep = out.iter().rposition(|c| *c != blank).map_or(0, |i| i + 1);
-                out.truncate(keep);
-                out
+                let keep = row.iter().rposition(|c| convert(c) != blank).map_or(0, |i| i + 1);
+                row[..keep].iter().map(convert).collect()
             })
             .collect();
         let modes = *self.term.mode();
