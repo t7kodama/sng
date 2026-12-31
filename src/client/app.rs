@@ -637,7 +637,7 @@ impl App {
             Msg::Server(m) => self.server(m)?,
             Msg::Input(i) => self.input(i)?,
             Msg::Commit(n) => {
-                if self.dialog.is_none() && self.held.is_none() && !self.flow.commit(Instant::now(), n, &self.world) {
+                if self.dialog.is_none() && self.held.is_none() && (self.prefixed.is_none() || n > 1) && !self.flow.commit(Instant::now(), n, &self.world) {
                     self.ignored();
                 }
             }
@@ -1266,7 +1266,7 @@ impl App {
             };
         }
         match k.code {
-            KeyCode::Char(' ' | 't') => self.close_term(),
+            KeyCode::Char(' ' | '\u{3000}' | 't') => self.close_term(), // full-width: an input method is on
             KeyCode::Char('d' | 'q') => {
                 self.quit = Some(String::new());
                 Ok(())
@@ -1343,7 +1343,7 @@ impl App {
             KeyCode::BackTab | KeyCode::PageUp => self.top.turn_page(-1),
             KeyCode::Enter => return self.top.selected(&self.world).map_or(Ok(()), |p| self.open(p)),
             KeyCode::Char(c @ '1'..='9') => return self.digit(c, 0),
-            KeyCode::Char(' ') => return self.toggle_flow(),
+            KeyCode::Char(' ' | '\u{3000}') => return self.toggle_flow(),
             KeyCode::Char('/') => self.find(),
             KeyCode::Char('m') => self.mark(),
             KeyCode::Char('a') => self.mark_all(),

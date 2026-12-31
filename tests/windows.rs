@@ -77,6 +77,21 @@ fn clicks_open_and_return() {
     t.wait_text("AGENTS 1");
 }
 
+/// With a Japanese input method on, the space bar sends a full-width space.
+#[test]
+fn a_full_width_space_is_a_space_to_us() {
+    let s = server("off");
+    assert!(s.cli(&["new", "--name", "alpha", "--", "cmd.exe", "/k", "echo inside alpha"]).status.success());
+    let t = Terminal::open(&s, 110, 32);
+    t.wait_text("AGENTS 1");
+    t.keys("\u{3000}");
+    t.wait_text("stop FLOW");
+    t.keys("1");
+    t.wait_inside("inside alpha");
+    t.keys(&format!("{PREFIX}\u{3000}"));
+    t.wait_text("AGENTS 1");
+}
+
 #[test]
 fn stopping_ends_everything() {
     let mut s = server("off");
@@ -156,6 +171,17 @@ fn flow_leads_from_one_to_the_next() {
         if i < 3 {
             until("the question", 5, &|l| l.iter().any(|x| x.contains("Do you want to proceed?")));
             std::thread::sleep(Duration::from_millis(800));
+            if i == 1 {
+                // It came up by itself, but what follows the prefix is meant for us.
+                t.keys(PREFIX);
+                std::thread::sleep(Duration::from_millis(100));
+                t.keys("\u{3000}");
+                t.wait_text("AGENTS 4");
+                assert!(!t.screen().iter().any(|l| l.contains("ignored")), "{}", t.screen().join("\n"));
+                t.keys("\u{3000}");
+                t.wait_inside("Do you want to proceed?");
+                std::thread::sleep(Duration::from_millis(800));
+            }
             t.keys("1");
         }
     }
