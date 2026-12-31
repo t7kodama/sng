@@ -35,6 +35,19 @@ sng stop --forget                        # 終了して、再開もしない
 
 `sng` を新しい版に入れ替えたときは、一度 `sng stop` が必要なことがあります（動いているエージェントも一度終わり、次に開くと再開します）。その場合は起動時に知らせます。
 
+## 言語 / Language
+
+日本語と英語に対応しています。画面を開くたび、コマンドを実行するたびに、次の順で決めます。
+
+1. 設定の `lang`（`"ja"` または `"en"`。既定の `"auto"` なら次へ）
+2. 環境変数 `LC_ALL`、`LC_MESSAGES`、`LANG`（`C` や `POSIX` は言語の指定とみなしません）
+3. macOS と Windows の表示言語
+4. どれも分からなければ日本語
+
+日本語以外の言語の環境では英語になります。一度だけ切り替えるなら `LANG=en_US.UTF-8 sng` です。トップ画面の計器（`NEEDS YOU` など）と `sng ls` の表は、どちらの言語でも英語です。
+
+*English: sng follows `LANG` and the display language of the system. To choose it yourself, put `lang = "en"` into the configuration file.*
+
 ## 終了や再起動のあと
 
 `sng stop`、PC の再起動、異常終了のあとに `sng` を開くと、前回の状態に戻ります。

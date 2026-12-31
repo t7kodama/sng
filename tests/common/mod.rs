@@ -25,7 +25,9 @@ impl Server {
 
     pub fn with(envs: &[(&str, &str)], config: &str) -> Server {
         let mut s = Server { dir: tempfile::tempdir().unwrap(), child: None, envs: envs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-        std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
+        // The tests read English, wherever they run.
+        let lang = if config.contains("lang =") { "" } else { "lang = \"en\"\n" };
+        std::fs::write(s.dir.path().join("config.toml"), format!("{lang}{config}")).unwrap();
         s.begin();
         s
     }

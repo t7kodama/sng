@@ -248,6 +248,8 @@ pub enum ClientMsg {
     // New messages go to the end: a server that does not know them only hangs up on them.
     /// The conversation a Claude is having, or none after it has been cleared.
     Conversation { pane: PaneId, id: Option<String> },
+    /// What the server says from now on is for a reader of this language.
+    Language { japanese: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

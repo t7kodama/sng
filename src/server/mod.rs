@@ -13,9 +13,10 @@ pub mod procs;
 pub mod saved;
 pub mod status;
 
-use crate::config::Config;
+use crate::config::{Config, Lang};
 use crate::hooks::{self, HookEvent};
 use crate::layout::Rect;
+use crate::lang::{self, say, tr};
 use crate::proto::*;
 use crate::resume::{self, Conversation};
 use crate::transport::{self, Listener, Stream};
@@ -162,7 +163,7 @@ pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
     let _ = std::env::set_current_dir(crate::paths::home());
 
     let config = Config::load(&config_file).unwrap_or_default();
-    crate::client::lang::set(config.lang);
+    lang::set(config.lang);
     let waiting = if config.restore { keep::recall(&dir) } else { Vec::new() };
     let shared = Arc::new(Shared {
         keeper: Mutex::new(keep::Keeper::new(config.restore)),
@@ -244,7 +245,7 @@ fn serve(shared: &Arc<Shared>, mut stream: Stream, id: u64) -> std::io::Result<(
     match read_msg(&mut stream)? {
         Some(ClientMsg::Hello { version: VERSION }) => {}
         Some(ClientMsg::Hello { version }) => {
-            let e = format!("the running server speaks protocol {VERSION}, this sng speaks {version}; `sng stop` ends the old server and its agents");
+            let e = say!("the running server speaks protocol {VERSION}, this sng speaks {version}; `sng stop` ends the old server and its agents", "動作中のサーバーと、この sng の版が違います（通信の版 {VERSION} と {version}）。`sng stop` で古いサーバーとエージェントを終了できます");
             return write_msg(&mut stream, &ServerMsg::Error(e));
         }
         Some(ClientMsg::Stop) => {
@@ -412,6 +413,7 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
         ClientMsg::Conversation { pane, id } => {
             core.slot(pane)?.talk = id.map_or(Conversation::None, Conversation::Known);
         }
+        ClientMsg::Language { japanese } => lang::set(if japanese { Lang::Ja } else { Lang::En }),
         ClientMsg::Stop => {
             core.stopping = true;
             return Ok(Some(ServerMsg::Ok));
@@ -429,7 +431,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
     let argv = if default_shell { shell(&config, &spec.env) } else { spec.argv };
     let cwd = spec.cwd.unwrap_or_else(crate::paths::home);
     if !cwd.is_dir() {
-        bail!("{}: no such directory", cwd.display());
+        bail!("{}: {}", tr("no such directory", "フォルダがありません"), cwd.display());
     }
     let split = spec.split.filter(|(p, _)| core.slots.contains_key(p));
     let kind = procs::kind_of_command(&argv).unwrap_or(Kind::Other);
@@ -551,7 +553,7 @@ fn start(shared: &Arc<Shared>, launch: &Launch, id: PaneId, run: u32) -> Result<
 fn restart(shared: &Arc<Shared>, core: &mut Core, id: PaneId) -> Result<()> {
     let slot = core.slot(id)?;
     if slot.info.exit_code.is_none() {
-        bail!("{} is still running", slot.info.name);
+        bail!("{}: {}", tr("still running", "まだ動いています"), slot.info.name);
     }
     let run = slot.run + 1;
     let pane = start(shared, &slot.launch, id, run)?;
@@ -591,7 +593,7 @@ impl Core {
     }
 
     fn slot(&mut self, id: PaneId) -> Result<&mut Slot> {
-        self.slots.get_mut(&id).ok_or_else(|| anyhow!("no pane {id}"))
+        self.slots.get_mut(&id).ok_or_else(|| anyhow!(say!("terminal {id} is gone", "端末 {id} はもうありません")))
     }
 
     fn tab(&mut self, id: TabId) -> Option<&mut TabInfo> {

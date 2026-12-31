@@ -1,6 +1,6 @@
 //! Questions the program asks: what to start, whether to end something, a new name.
 
-use super::lang::tr;
+use crate::lang::{say, tr};
 use super::theme::{self, rgb};
 use crate::config::Config;
 use crate::gfx::buffer::{fit, width, Buffer, Style};
@@ -356,7 +356,8 @@ impl Dialog {
             Dialog::Launch(l) => l.draw(b, plain),
             Dialog::Find(f) => f.draw(b, plain),
             Dialog::Instruct { panes, names, text } => {
-                let title = tr("INSTRUCT {}", "{} 体に指示").replace("{}", &panes.len().to_string());
+                let n = panes.len();
+            let title = say!("INSTRUCT {n}", "{n} 体に指示");
                 let r = panel(b, 90.min(b.w.saturating_sub(4)), 7, &title, theme::GREEN);
                 let w = r.w.saturating_sub(6) as usize;
                 // Whom: the most important thing to know before sending.
@@ -569,7 +570,7 @@ pub fn split_command(s: &str) -> Result<Vec<String>, String> {
         }
     }
     if quote.is_some() {
-        return Err("a quote is not closed".into());
+        return Err(tr("a quote is not closed", "引用符が閉じていません").into());
     }
     out.extend(word);
     Ok(out)

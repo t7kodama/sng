@@ -2,7 +2,7 @@
 use super::saved::{self, Left, Saved, Tab};
 use super::*;
 use crate::cli::environment;
-use crate::client::lang::tr;
+use crate::lang::tr;
 use crate::layout::{Dir, Node};
 use crate::resume::{self, Conversation};
 use std::path::Path;

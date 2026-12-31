@@ -54,7 +54,7 @@ esac"#,
         let mut c: Command = self.s.command(&["import", "herdr"]);
         let path = format!("{}:{}", self.bin.display(), std::env::var("PATH").unwrap());
         c.args(args).env("PATH", path).env("H", self.s.path()).env("XDG_CONFIG_HOME", self.s.path().join("cfg")).env_remove("HERDR_ENV").env_remove("HERDR_PANE_ID");
-        c.env("LC_ALL", "C").stdin(Stdio::null()).output().unwrap()
+        c.stdin(Stdio::null()).output().unwrap()
     }
 
     fn herdr_was_stopped(&self) -> bool {
@@ -72,7 +72,7 @@ fn everything_moves_with_its_conversation() {
     let before = std::fs::read(h.s.path().join("cfg/herdr/session.json")).unwrap();
     let out = h.import(&["--yes"]);
     assert!(out.status.success() && text(&out).contains("moved 6"), "{}", text(&out));
-    assert!(text(&out).contains("1 agents are working"), "{}", text(&out));
+    assert!(text(&out).contains("1 agent is working"), "{}", text(&out));
     assert!(h.herdr_was_stopped() && !h.s.path().join("running").exists());
     assert_eq!(std::fs::read(h.s.path().join("cfg/herdr/session.json")).unwrap(), before, "herdr's file is only read");
 

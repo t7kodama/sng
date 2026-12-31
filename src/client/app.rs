@@ -14,7 +14,7 @@ use super::top::{cards, Hit, Top};
 use super::top::calm::Why;
 use super::transition::Transition;
 use super::world::World;
-use super::lang::{self, tr};
+use crate::lang::{s as plural, say, tr};
 use crate::config::{Colors, Config, Fx};
 use crate::gfx::buffer::{width, Buffer, Depth, Painter, Style};
 use crate::layout::{Dir, Toward};
@@ -140,12 +140,13 @@ struct App {
 }
 
 pub fn run(config: Config) -> Result<()> {
-    let prefix = super::keys::parse_key(&config.prefix);
-    let Some(prefix) = prefix else { bail!("the prefix `{}` in the configuration is not a key", config.prefix) };
-    let next = super::keys::parse_key(&config.next);
-    let Some(next) = next else { bail!("`next = {:?}` in the configuration is not a key", config.next) };
-    lang::set(config.lang);
+    let (p, n) = (&config.prefix, &config.next);
+    let prefix = super::keys::parse_key(p);
+    let Some(prefix) = prefix else { bail!(say!("the prefix `{p}` in the configuration is not a key", "設定の prefix `{p}` はキーではありません")) };
+    let next = super::keys::parse_key(n);
+    let Some(next) = next else { bail!(say!("`next = {n:?}` in the configuration is not a key", "設定の `next = {n:?}` はキーではありません")) };
     let conn = Conn::open_or_start(&crate::paths::runtime())?;
+    Conn::announce_language(&crate::paths::runtime());
     let mut server = conn.stream.try_clone()?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
 
@@ -501,9 +502,10 @@ impl App {
         if queue.is_empty() {
             self.alerts.clear();
         } else if self.alerts.due(now) {
-            let message = match (&queue[..], self.world.pane(queue[0])) {
-                ([_], Some(p)) => tr("{} needs you", "{} が返事を待っています").replace("{}", &p.name),
-                _ => tr("{} agents are waiting for you", "{} 体が返事を待っています").replace("{}", &queue.len().to_string()),
+            let n = queue.len();
+            let message = match (&queue[..], self.world.pane(queue[0]).map(|p| &p.name)) {
+                ([_], Some(name)) => say!("{name} needs you", "{name} が返事を待っています"),
+                _ => say!("{n} agents are waiting for you", "{n} 体が返事を待っています"),
             };
             self.extra.extend(notify::alert(self.config.notify, &message));
             self.dirty = true;
@@ -605,7 +607,8 @@ impl App {
 
     fn copied(&mut self, text: &str) {
         let n = text.chars().count();
-        self.toast(tr("copied {} characters", "{} 文字をコピーしました").replace("{}", &n.to_string()), theme::GREEN);
+        let s = plural(n);
+        self.toast(say!("copied {n} character{s}", "{n} 文字をコピーしました"), theme::GREEN);
     }
 
     // ------------------------------------------------------------ messages
@@ -614,7 +617,7 @@ impl App {
         match m {
             #[cfg(unix)]
             Msg::Quit => self.quit = Some(String::new()),
-            Msg::Gone => self.quit = Some("lost the server".into()),
+            Msg::Gone => self.quit = Some(tr("lost the server", "サーバーとの接続が切れました").into()),
             Msg::Server(m) => self.server(m)?,
             Msg::Input(i) => self.input(i)?,
             Msg::Commit(n) => {
@@ -737,13 +740,14 @@ impl App {
                 // Who has not got it keeps the mark, for another try.
                 self.top.ops.marks = left.iter().copied().filter(|p| self.world.pane(*p).is_some()).collect();
                 let names = |v: &[PaneId]| v.iter().filter_map(|p| Some(self.world.pane(*p)?.name.clone())).collect::<Vec<_>>().join(", ");
-                let mut text = tr("sent to {}", "{} 体に送りました").replace("{}", &sent.len().to_string());
+                let (n, s, left_out, typed) = (sent.len(), plural(sent.len()), names(&left), names(&held));
+                let mut text = say!("sent to {n} agent{s}", "{n} 体に送りました");
                 if !left.is_empty() {
-                    text += &tr(" — not to {}, who is asking something", " — 質問中の {} には送っていません").replace("{}", &names(&left));
+                    text += &say!(" — not to {left_out}, who is asking something", " — 質問中の {left_out} には送っていません");
                 }
                 if !held.is_empty() {
                     // Another try would paste it twice.
-                    text += &tr(" — in {} it is typed but not sent: a question came up", " — {} は入力済み・未送信（直後に質問が出たため）").replace("{}", &names(&held));
+                    text += &say!(" — in {typed} it is typed but not sent: a question came up", " — {typed} は入力済み・未送信（直後に質問が出たため）");
                 }
                 self.toast(text, if left.is_empty() && held.is_empty() { theme::GREEN } else { theme::AMBER });
             }
@@ -766,16 +770,16 @@ impl App {
             return;
         }
         let looking = self.window_focused && self.term.as_ref().is_some_and(|t| self.world.tab(t.tab).is_some_and(|t| t.root.contains(pane)));
-        let name = self.world.pane(pane).map_or("an agent", |p| &p.name).to_string();
+        let name = self.world.pane(pane).map_or(tr("an agent", "エージェント"), |p| &p.name).to_string();
         let name = &*name;
         let message = match event {
             Event::Exited { code } if *code != 0 && !looking && self.window_focused => {
                 // Not in line, and not on every screen, but nothing to miss either.
-                return self.toast(tr("{} has failed", "{} が異常終了しました").replace("{}", name), theme::RED);
+                return self.toast(say!("{name} has failed", "{name} が異常終了しました"), theme::RED);
             }
-            Event::Blocked => tr("{} needs you", "{} が返事を待っています").replace("{}", name),
-            Event::Done if !self.window_focused => tr("{} is done", "{} が完了しました").replace("{}", name),
-            Event::Exited { code } if *code != 0 && !self.window_focused => tr("{} has failed", "{} が異常終了しました").replace("{}", name),
+            Event::Blocked => say!("{name} needs you", "{name} が返事を待っています"),
+            Event::Done if !self.window_focused => say!("{name} is done", "{name} が完了しました"),
+            Event::Exited { code } if *code != 0 && !self.window_focused => say!("{name} has failed", "{name} が異常終了しました"),
             _ => return,
         };
         if looking {
@@ -865,7 +869,7 @@ impl App {
         self.digits = None;
         self.dirty = true;
         if n == 0 || n > last {
-            self.toast(tr("there is no number {}", "{} 番はいません").replace("{}", &n.to_string()), theme::AMBER);
+            self.toast(say!("there is no number {n}", "{n} 番はいません"), theme::AMBER);
             return Ok(());
         }
         if n * 10 > last {
@@ -1012,7 +1016,8 @@ impl App {
 
     fn end(&mut self) {
         if let Some(p) = self.current().and_then(|c| self.world.pane(c)) {
-            let text = tr("end {}?", "{} を終了しますか？").replace("{}", &p.name);
+            let name = &p.name;
+            let text = say!("end {name}?", "{name} を終了しますか？");
             self.dialog = Some(Dialog::confirm(text, ClientMsg::Kill { pane: p.id }));
         }
     }

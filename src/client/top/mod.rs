@@ -8,7 +8,7 @@ pub mod layout;
 pub mod scene;
 pub mod sky;
 
-use super::lang::tr;
+use crate::lang::{say, tr};
 use super::theme::{self, rgb, Rgb};
 use super::world::World;
 use crate::config::Fx;
@@ -544,7 +544,8 @@ impl Top {
             items.push((tr("/ find", "/ 検索").to_string(), Hit::Find));
         }
         if !self.ops.marks.is_empty() {
-            items.push((format!("i {}", tr("instruct {}", "{} 体に指示").replace("{}", &self.ops.marks.len().to_string())), Hit::Instruct));
+            let n = self.ops.marks.len();
+            items.push((say!("i instruct {n}", "i {n} 体に指示"), Hit::Instruct));
         }
         if let Some(d) = self.ops.digits {
             items.insert(0, (format!("{d}_ …"), Hit::Help));

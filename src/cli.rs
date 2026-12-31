@@ -1,7 +1,7 @@
 //! The command line.
-use crate::client::lang::{self, tr};
 use crate::client::{self, conn::Conn};
-use crate::config::Config;
+use crate::config::{Config, Lang};
+use crate::lang::{self, say, tr};
 use crate::proto::*;
 use crate::server::{keep, saved};
 use crate::{hooks, paths, server, transport};
@@ -14,29 +14,50 @@ const HELP: &str = "\
 SINGULARITY — many AI coding agents, one terminal
 
 usage:
-  sng                                   open the singularity (starts the server if needed)
+  sng                                   open the screen; starts the server too
   sng new [--name N] [--cwd DIR] [-- CMD...]
-                                        start an agent in the background; no CMD: a shell
+                                        start in the background; default: shell
   sng ls                                list what is running
   sng kill ID|NAME                      end one
-  sng stop [--forget]                   end everything, server included; the next `sng`
-                                        brings it back, unless told to forget it
+  sng stop [--forget]                   end everything; the next `sng` brings it
+                                        back, unless told to forget it
   sng import herdr [--dry-run] [--session NAME] [--agents-only] [--yes]
-                                        move in from herdr: tabs, folders, conversations
+                                        move in from herdr with conversations
   sng help | version
 
 inside, ctrl+b ? shows the keys.";
 
+const HELP_JA: &str = "\
+SINGULARITY — たくさんの AI エージェントを、1 つの端末で
+
+使い方:
+  sng                                   画面を開く（必要ならサーバーも起動）
+  sng new [--name N] [--cwd DIR] [-- CMD...]
+                                        エージェントを裏で起動（既定はシェル）
+  sng ls                                動いているものの一覧
+  sng kill ID|NAME                      1 つ終了する
+  sng stop [--forget]                   全部終了。次に `sng` を開くと再開
+                                        （--forget なら再開しない）
+  sng import herdr [--dry-run] [--session NAME] [--agents-only] [--yes]
+                                        herdr からタブ、フォルダ、会話を移す
+  sng help | version
+
+画面の中では ctrl+b ? で操作一覧を表示します。";
+
 pub fn main(args: Vec<String>) -> Result<()> {
     let rest = args.get(1..).unwrap_or_default();
-    match args.first().map(|s| s.as_str()) {
+    let command = args.first().map(|s| s.as_str());
+    if command != Some("hook") {
+        lang::set(Config::load(&paths::config_file()).map_or(Lang::Auto, |c| c.lang));
+    }
+    match command {
         None => open(),
         Some("new") => new(rest),
         Some("ls" | "list") => list(),
         Some("kill") => kill(rest),
         Some("stop") => stop(rest.iter().any(|a| a == "--forget")),
         Some("import") if rest.first().is_some_and(|w| w == "herdr") => crate::herdr::import(&rest[1..]),
-        Some("import") => bail!("from where? `sng import herdr`"),
+        Some("import") => bail!(tr("from where? `sng import herdr`", "どこから移しますか？ `sng import herdr`")),
         Some("server") => server::run(paths::runtime(), paths::config_file()),
         Some("hook") => {
             // Runs inside an agent: whatever goes wrong here is not the agent's problem.
@@ -44,23 +65,23 @@ pub fn main(args: Vec<String>) -> Result<()> {
             Ok(())
         }
         Some("help" | "--help" | "-h") => {
-            println!("{HELP}");
+            println!("{}", tr(HELP, HELP_JA));
             Ok(())
         }
         Some("version" | "--version" | "-V") => {
             println!("sng {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command `{other}`\n\n{HELP}"),
+        Some(other) => bail!("{}\n\n{}", say!("unknown command `{other}`", "`{other}` というコマンドはありません"), tr(HELP, HELP_JA)),
     }
 }
 
 fn open() -> Result<()> {
     if std::env::var_os("SNG_PANE").is_some() {
-        bail!("this already is a terminal inside the singularity; ctrl+b space shows the top screen");
+        bail!(tr("this already is a terminal inside the singularity; ctrl+b space shows the top screen", "ここはすでに sng の中の端末です。ctrl+b space でトップ画面に移れます"));
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        bail!("this needs a terminal; `sng help` lists commands that do not");
+        bail!(tr("this needs a terminal; `sng help` lists commands that do not", "端末の中で実行してください。端末なしで使えるコマンドは `sng help` で見られます"));
     }
     let config = Config::load(&paths::config_file()).map_err(|e| anyhow!(e))?;
     client::app::run(config)
@@ -71,16 +92,20 @@ fn new(args: &[String]) -> Result<()> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--name" => spec.name = Some(it.next().context("--name needs a value")?.clone()),
+            "--name" => spec.name = Some(it.next().context(tr("--name needs a value", "--name には名前が必要です"))?.clone()),
             "--cwd" => {
-                let dir = PathBuf::from(it.next().context("--cwd needs a value")?);
-                spec.cwd = Some(std::env::current_dir().map(|c| c.join(&dir)).unwrap_or(dir));
+                let dir = PathBuf::from(it.next().context(tr("--cwd needs a value", "--cwd にはフォルダが必要です"))?);
+                let dir = std::env::current_dir().map(|c| c.join(&dir)).unwrap_or(dir);
+                if !dir.is_dir() {
+                    bail!("{}: {}", tr("no such directory", "フォルダがありません"), dir.display());
+                }
+                spec.cwd = Some(dir);
             }
             "--" => {
                 spec.argv = it.cloned().collect();
                 break;
             }
-            s if s.starts_with('-') => bail!("unknown option `{s}`"),
+            s if s.starts_with('-') => bail!(say!("unknown option `{s}`", "`{s}` というオプションはありません")),
             _ => {
                 spec.argv = std::iter::once(a).chain(it).cloned().collect();
                 break;
@@ -108,13 +133,13 @@ fn state(conn: &mut Conn) -> Result<State> {
 
 fn list() -> Result<()> {
     let Ok(mut conn) = Conn::open(&paths::runtime()) else {
-        println!("nothing is running");
+        println!("{}", tr("nothing is running", "何も動いていません"));
         remembered();
         return Ok(());
     };
     let state = state(&mut conn)?;
     if state.panes.is_empty() {
-        println!("nothing is running");
+        println!("{}", tr("nothing is running", "何も動いていません"));
         return Ok(());
     }
     println!("{:<4} {:<24} {:<9} {:>6}  DIR", "ID", "NAME", "STATE", "AGE");
@@ -139,29 +164,28 @@ pub fn duration(ms: u64) -> String {
 }
 
 fn kill(args: &[String]) -> Result<()> {
-    let target = args.first().context("which one? `sng ls` shows ids and names")?;
+    let target = args.first().context(tr("which one? `sng ls` shows ids and names", "どれを終了しますか？ ID と名前は `sng ls` で見られます"))?;
     let mut conn = Conn::open(&paths::runtime())?;
     let panes = state(&mut conn)?.panes;
     let found = panes.iter().find(|p| p.name == *target).or_else(|| panes.iter().find(|p| p.id.to_string() == *target));
-    let pane = found.with_context(|| format!("no agent `{target}`"))?.id;
+    let pane = found.with_context(|| say!("no agent `{target}`", "`{target}` は見つかりません"))?.id;
     conn.request(ClientMsg::Kill { pane })?;
     Ok(())
 }
 
 /// Says what the next `sng` will bring back.
 fn remembered() {
-    let config = Config::load(&paths::config_file()).unwrap_or_default();
-    lang::set(config.lang);
     let n = saved::load(&paths::runtime()).panes();
-    if config.restore && n > 0 {
-        println!("{}", tr("{} terminals are remembered; `sng` brings them back (`sng stop --forget` does not)", "端末 {} 個を記録しています。`sng` を開くと再開します（忘れるには `sng stop --forget`）").replace("{}", &n.to_string()));
+    if Config::load(&paths::config_file()).unwrap_or_default().restore && n > 0 {
+        let (what, them) = if n == 1 { ("terminal is", "it") } else { ("terminals are", "them") };
+        println!("{}", say!("{n} {what} remembered; `sng` brings {them} back (`sng stop --forget` forgets {them})", "端末 {n} 個を記録しています。`sng` を開くと再開します（忘れるには `sng stop --forget`）"));
     }
 }
 
 fn stop(forget: bool) -> Result<()> {
     let dir = paths::runtime();
     if !transport::alive(&dir) {
-        println!("nothing is running");
+        println!("{}", tr("nothing is running", "何も動いていません"));
         if forget {
             saved::forget(&dir);
         }
@@ -174,14 +198,14 @@ fn stop(forget: bool) -> Result<()> {
             let _ = saved::store(&dir, &serde_json::to_string_pretty(&keep::from_state(&state))?);
         }
     }
-    let mut stream = transport::connect(&dir).context("the server does not answer")?;
+    let mut stream = transport::connect(&dir).context(tr("the sng server does not answer", "sng のサーバーが応答しません"))?;
     // No handshake, so this also ends a server of another version.
     write_msg(&mut stream, &ClientMsg::Stop)?;
     // Wait until it is really gone, so `sng stop && sng` works.
     let start = Instant::now();
     while transport::alive(&dir) {
         if start.elapsed() > Duration::from_secs(8) {
-            bail!("the server does not stop");
+            bail!(tr("the server does not stop", "サーバーが終了しません"));
         }
         std::thread::sleep(Duration::from_millis(30));
     }

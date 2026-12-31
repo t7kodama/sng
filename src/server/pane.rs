@@ -63,7 +63,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
 impl Pane {
     /// Starts a process. `on_signal` is called from background threads.
     pub fn spawn(launch: &Launch, on_signal: impl Fn(Signal) + Send + Sync + 'static) -> Result<Pane> {
-        let program = launch.argv.first().ok_or_else(|| anyhow!("empty command"))?;
+        let program = launch.argv.first().ok_or_else(|| anyhow!(crate::lang::tr("empty command", "コマンドが空です")))?;
         let mut cmd = CommandBuilder::new(program);
         cmd.args(&launch.argv[1..]);
         cmd.cwd(&launch.cwd);

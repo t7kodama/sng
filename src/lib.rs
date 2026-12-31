@@ -5,6 +5,7 @@ pub mod config;
 pub mod gfx;
 pub mod herdr;
 pub mod hooks;
+pub mod lang;
 pub mod layout;
 pub mod paths;
 pub mod proto;

@@ -1,4 +1,5 @@
 //! Reaching the server, and starting it when there is none.
+use crate::lang::{self, say, tr};
 use crate::proto::*;
 use crate::transport::{self, Stream};
 use anyhow::{bail, Context, Result};
@@ -14,9 +15,9 @@ impl Conn {
     /// Connects to a running server.
     pub fn open(dir: &Path) -> Result<Conn> {
         if !transport::alive(dir) {
-            bail!("no sng server is running");
+            bail!(tr("nothing is running; start with `sng`", "何も動いていません。`sng` で始めます"));
         }
-        let stream = transport::connect(dir).context("the sng server does not answer")?;
+        let stream = transport::connect(dir).context(tr("the sng server does not answer", "sng のサーバーが応答しません"))?;
         let mut c = Conn { stream };
         c.stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         match c.request(ClientMsg::Hello { version: VERSION })? {
@@ -29,7 +30,9 @@ impl Conn {
 
     /// Connects, starting the server first if needed.
     pub fn open_or_start(dir: &Path) -> Result<Conn> {
-        transport::create_private_dir(dir).with_context(|| format!("cannot use {}", dir.display()))?;
+        let (d, log) = (dir.display(), dir.join("server.log"));
+        let log = log.display();
+        transport::create_private_dir(dir).with_context(|| say!("cannot use {d}", "{d} を使えません"))?;
         if !transport::alive(dir) {
             start_server(dir)?;
         }
@@ -39,10 +42,19 @@ impl Conn {
                 return Conn::open(dir);
             }
             if start.elapsed() > Duration::from_secs(8) {
-                bail!("the server did not start; see {}", dir.join("server.log").display());
+                bail!(say!("the server did not start; see {log}", "サーバーが起動しません。{log} を見てください"));
             }
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    /// Tells the server the language of this screen. That needs a connection of its own,
+    /// because a server that does not know the message hangs up.
+    pub fn announce_language(dir: &Path) {
+        let _ = Conn::open(dir).and_then(|mut c| {
+            c.send(&ClientMsg::Language { japanese: lang::is_japanese() })?;
+            c.request(ClientMsg::List) // has been heard once this is answered
+        });
     }
 
     pub fn send(&mut self, m: &ClientMsg) -> Result<()> {
@@ -55,7 +67,7 @@ impl Conn {
         match read_msg(&mut self.stream)? {
             Some(ServerMsg::Error(e)) => bail!(e),
             Some(m) => Ok(m),
-            None => bail!("the server hung up"),
+            None => bail!(tr("the server hung up", "サーバーが接続を切りました")),
         }
     }
 }
@@ -65,7 +77,7 @@ fn start_server(dir: &Path) -> Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("server").env("SNG_DIR", dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     detach(&mut cmd);
-    cmd.spawn().context("cannot start the server")?;
+    cmd.spawn().context(tr("cannot start the server", "サーバーを起動できません"))?;
     Ok(())
 }
 

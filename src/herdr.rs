@@ -2,7 +2,7 @@
 //! conversation. herdr's own files are only read, so the way back stays open.
 use crate::cli::environment;
 use crate::client::conn::Conn;
-use crate::client::lang::{self, tr};
+use crate::lang::{s, say, tr};
 use crate::config::Config;
 use crate::gfx::buffer::{fit, width};
 use crate::layout::Dir;
@@ -89,7 +89,7 @@ struct Resume {
 }
 
 fn parse(text: &str) -> Result<Saved> {
-    let broken = "herdr's session.json cannot be read";
+    let broken = tr("herdr's session.json cannot be read", "herdr の session.json を読めません");
     let mut v: serde_json::Value = serde_json::from_str(text).context(broken)?;
     // Before there were tabs, a workspace was what a tab is now.
     for w in v["workspaces"].as_array_mut().into_iter().flatten() {
@@ -101,7 +101,8 @@ fn parse(text: &str) -> Result<Saved> {
     }
     let saved: Saved = serde_json::from_value(v).context(broken)?;
     if saved.version > VERSION {
-        bail!("this herdr saves its sessions in a newer format ({}) than sng knows ({VERSION})", saved.version);
+        let v = saved.version;
+        bail!(say!("this herdr saves its sessions in a newer format ({v}) than sng knows ({VERSION})", "この herdr の保存形式（{v}）は新しく、sng が対応しているのは {VERSION} までです"));
     }
     Ok(saved)
 }
@@ -435,7 +436,7 @@ impl Herdr {
         if let Some(s) = &self.session {
             c.args(["--session", s]);
         }
-        let out = c.args(args).output().context("cannot run `herdr`")?;
+        let out = c.args(args).output().context(tr("cannot run `herdr`", "`herdr` を実行できません"))?;
         if !out.status.success() {
             bail!("`herdr {}`: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -482,11 +483,11 @@ impl Herdr {
             Some(s) => Command::new("herdr").args(["session", "stop", s]).output(),
             None => Command::new("herdr").args(["server", "stop"]).output(),
         };
-        let out = out.context("cannot run `herdr`")?;
+        let out = out.context(tr("cannot run `herdr`", "`herdr` を実行できません"))?;
         let start = Instant::now();
         while self.is_running() {
             if start.elapsed() > FAREWELL {
-                bail!("herdr does not stop: {}", String::from_utf8_lossy(&out.stderr).trim());
+                bail!("{}: {}", tr("herdr does not stop", "herdr が終了しません"), String::from_utf8_lossy(&out.stderr).trim());
             }
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -513,21 +514,21 @@ struct Options {
 }
 
 pub fn import(args: &[String]) -> Result<()> {
-    let config = Config::load(&paths::config_file()).map_err(|e| anyhow!(e))?;
-    lang::set(config.lang);
+    // Better to stumble over the configuration now than after herdr has been stopped.
+    Config::load(&paths::config_file()).map_err(|e| anyhow!(e))?;
     let mut o = Options::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--session" => o.session = Some(it.next().context("--session needs a name")?.clone()).filter(|s| s != "default"),
+            "--session" => o.session = Some(it.next().context(tr("--session needs a name", "--session には名前が必要です"))?.clone()).filter(|s| s != "default"),
             "--dry-run" | "-n" => o.dry_run = true,
             "--yes" | "-y" => o.yes = true,
             "--agents-only" => o.agents_only = true,
-            _ => bail!("unknown option `{a}`"),
+            _ => bail!(say!("unknown option `{a}`", "`{a}` というオプションはありません")),
         }
     }
     if o.session.as_ref().is_some_and(|s| s.contains(['/', '\\']) || s.starts_with('.')) {
-        bail!("that is not the name of a herdr session");
+        bail!(tr("that is not the name of a herdr session", "herdr のセッション名ではありません"));
     }
     run(&o)
 }
@@ -536,7 +537,7 @@ fn run(o: &Options) -> Result<()> {
     let herdr = Herdr { session: o.session.clone() };
     let file = session_file(o.session.as_deref());
     let read = || -> Result<Saved> {
-        let text = std::fs::read_to_string(&file).with_context(|| tr("no herdr session at {}", "herdr のセッションがありません: {}").replace("{}", &file.display().to_string()))?;
+        let text = std::fs::read_to_string(&file).with_context(|| format!("{}: {}", tr("no herdr session", "herdr のセッションがありません"), file.display()))?;
         parse(&text)
     };
     let running = herdr.is_running();
@@ -565,7 +566,8 @@ fn run(o: &Options) -> Result<()> {
         let busy = live.iter().filter(|l| l.agent_status.as_deref() == Some("working")).count();
         println!("\n{}", tr("herdr is running. It has to stop first: the same conversation must not go on in two places.\nStopping it ends everything in it.", "herdr は動作中です。同じ会話を 2 か所で動かさないため、先に herdr を止めます。\nherdr の中で動いているものは、すべて終了します。"));
         if busy > 0 {
-            println!("{}", tr("{} agents are working right now and would be interrupted. Better wait for them.", "いま {} 体が作業中です。止めると中断されるので、終わるのを待つことを勧めます。").replace("{}", &busy.to_string()));
+            let (who, them) = if busy == 1 { ("agent is", "it") } else { ("agents are", "them") };
+            println!("{}", say!("{busy} {who} working right now and would be interrupted. Better wait for {them}.", "いま {busy} 体が作業中です。止めると中断されるので、終わるのを待つことを勧めます。"));
         }
     }
     if o.dry_run {
@@ -611,7 +613,7 @@ fn run(o: &Options) -> Result<()> {
             })
         });
         for pane in &left {
-            println!("  ! {}", tr("{} is still running outside herdr and was left alone", "{} は herdr の外でまだ動いているため、移しませんでした").replace("{}", pane));
+            println!("  ! {}", say!("{pane} is still running outside herdr and was left alone", "{pane} は herdr の外でまだ動いているため、移しませんでした"));
         }
     }
     let total = tabs.iter().map(|t| t.root.moves().len()).sum::<usize>();
@@ -619,7 +621,8 @@ fn run(o: &Options) -> Result<()> {
     for t in &tabs {
         open(&mut conn, t, &mut failed)?;
     }
-    println!("{}", tr("moved {} — open them with `sng`", "{} 件を移しました — `sng` で開きます").replace("{}", &(total - failed.len()).to_string()));
+    let moved = total - failed.len();
+    println!("{}", say!("moved {moved} — `sng` opens the screen", "{moved} 件を移しました — `sng` で開きます"));
     for f in &failed {
         println!("  ! {f}");
     }
@@ -641,16 +644,20 @@ fn select(tabs: Vec<PlannedTab>, o: &Options, here: &[Vec<String>], notes: &mut 
     let mut out = Vec::new();
     for t in tabs {
         let label = |m: &Move| m.name.clone().or(m.agent.clone()).unwrap_or_else(|| tr("shell", "シェル").into());
+        let already = |m: &Move| {
+            let who = label(m);
+            say!("{who} is in sng already", "{who} はすでに sng にあります")
+        };
         // A tab whose agents are all here has been moved before, shells and all.
         let agents: Vec<Move> = t.root.moves().into_iter().filter(|m| matches!(m.what, What::Resume(_))).cloned().collect();
         let known = |m: &Move| matches!(m.what, What::Resume(_)) && here.contains(&m.argv);
         if !agents.is_empty() && agents.iter().all(&known) {
-            notes.extend(agents.iter().map(|m| tr("{} is in sng already", "{} はすでに sng にあります").replace("{}", &label(m))));
+            notes.extend(agents.iter().map(already));
             continue;
         }
         let root = t.root.keep(&mut |m| {
             if known(m) {
-                notes.push(tr("{} is in sng already", "{} はすでに sng にあります").replace("{}", &label(m)));
+                notes.push(already(m));
                 return false;
             }
             if o.agents_only && m.agent.is_none() {
@@ -665,7 +672,7 @@ fn select(tabs: Vec<PlannedTab>, o: &Options, here: &[Vec<String>], notes: &mut 
         out.extend(root.map(|root| PlannedTab { root, ..t }));
     }
     let missing: HashSet<String> = out.iter().flat_map(|t| t.root.moves()).filter_map(|m| m.argv.first()).filter(|c| !crate::client::dialog::on_path(c)).cloned().collect();
-    notes.extend(missing.iter().map(|c| tr("`{}` is not on the PATH here; those agents will not start", "`{}` がこの端末の PATH にありません。該当のエージェントは起動できません").replace("{}", c)));
+    notes.extend(missing.iter().map(|c| say!("`{c}` is not on the PATH here; its agents will not start", "`{c}` がこの端末の PATH にありません。該当のエージェントは起動できません")));
     out
 }
 
@@ -677,7 +684,8 @@ fn show(tabs: &[PlannedTab], notes: &[String]) {
         s + &" ".repeat(gap)
     };
     let moves = tabs.iter().map(|t| t.root.moves().len()).sum::<usize>();
-    println!("{}\n", tr("From herdr to sng: {} terminals in {} tabs", "herdr から sng へ: 端末 {} 個、タブ {} 個").replacen("{}", &moves.to_string(), 1).replacen("{}", &tabs.len().to_string(), 1));
+    let (tabs_n, a, b) = (tabs.len(), s(moves), s(tabs.len()));
+    println!("{}\n", say!("From herdr to sng: {moves} terminal{a} in {tabs_n} tab{b}", "herdr から sng へ: 端末 {moves} 個、タブ {tabs_n} 個"));
     for (i, t) in tabs.iter().enumerate() {
         for (n, m) in t.root.moves().into_iter().enumerate() {
             let number = if n == 0 { format!("{:>3}", i + 1) } else { "  └".into() };
