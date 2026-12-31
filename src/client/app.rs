@@ -212,6 +212,7 @@ pub fn run(config: Config) -> Result<()> {
         quit: None,
     };
     app.top.auto_calm = app.config.auto_calm;
+    app.top.herdr = crate::herdr::has_sessions();
     app.conn.send(&ClientMsg::Attach)?;
     app.tell_view()?;
     if app.config.intro {

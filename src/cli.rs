@@ -18,6 +18,8 @@ usage:
   sng ls                                list what is running
   sng kill ID|NAME                      end one
   sng stop                              end everything, server included
+  sng import herdr [--dry-run] [--session NAME] [--agents-only] [--yes]
+                                        move in from herdr: tabs, folders, conversations
   sng help | version
 
 inside, ctrl+b ? shows the keys.";
@@ -30,6 +32,8 @@ pub fn main(args: Vec<String>) -> Result<()> {
         Some("ls" | "list") => list(),
         Some("kill") => kill(rest),
         Some("stop") => stop(),
+        Some("import") if rest.first().is_some_and(|w| w == "herdr") => crate::herdr::import(&rest[1..]),
+        Some("import") => bail!("from where? `sng import herdr`"),
         Some("server") => server::run(paths::runtime(), paths::config_file()),
         Some("hook") => {
             // Runs inside an agent: whatever goes wrong here is not the agent's problem.

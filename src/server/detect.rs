@@ -62,7 +62,7 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
         return Some(Status::Working);
     }
     let bottom = tail(screen, 24);
-    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue"].iter().any(|s| has(&bottom, s)) {
+    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| has(&bottom, s)) {
         return Some(Status::Blocked);
     }
     if bottom.iter().any(|l| l.contains(" to interrupt)") && l.trim_start().starts_with(['•', '◦'])) {
@@ -256,6 +256,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(x(include_str!("../../tests/screens/codex-idle.txt")), Some(Status::Idle));
         assert_eq!(x(include_str!("../../tests/screens/codex-working.txt")), Some(Status::Working));
         assert_eq!(x(include_str!("../../tests/screens/codex-permission.txt")), Some(Status::Blocked));
+        assert_eq!(x(include_str!("../../tests/screens/codex-hooks-review.txt")), Some(Status::Blocked));
     }
 
     #[test]

@@ -541,7 +541,7 @@ fn complete_dir(typed: &str) -> Option<String> {
     (common.len() > start.len()).then(|| format!("{base}{common}"))
 }
 
-fn on_path(program: &str) -> bool {
+pub fn on_path(program: &str) -> bool {
     if Path::new(program).components().count() > 1 {
         return Path::new(program).is_file();
     }

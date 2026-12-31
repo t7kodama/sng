@@ -62,6 +62,8 @@ pub struct Top {
     pub cpu: f32,
     /// Put the show on hold when it is hidden or in the way.
     pub auto_calm: bool,
+    /// There is a herdr session that could move in.
+    pub herdr: bool,
     calm: calm::Calm,
     /// Share of the core that no card covers; none if the cards are in need of its room.
     visible: f32,
@@ -106,7 +108,7 @@ fn floats(r: Rect) -> [f32; 4] {
 impl Top {
     pub fn new(fx: Fx) -> Top {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        Top { ops: Ops::default(), cpu: 0.0, auto_calm: true, calm: calm::Calm::default(), visible: 1.0, judged: (0, (0, 0)), fx, selected: None, page: 0, pages: 1, below: false, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
+        Top { ops: Ops::default(), cpu: 0.0, auto_calm: true, herdr: false, calm: calm::Calm::default(), visible: 1.0, judged: (0, (0, 0)), fx, selected: None, page: 0, pages: 1, below: false, size: (0, 0), cards: Vec::new(), moving: HashMap::new(), zones: Vec::new(), time: 0.0, scene: Scene::new(seed) }
     }
 
     pub fn fx(&self) -> Fx {
@@ -307,6 +309,10 @@ impl Top {
             let s = tr(" no agents yet — press n to wake the first one ", " まだ誰もいません — n で最初のエージェントを起動 ");
             let y = if self.alive() { b.h as i32 * 4 / 5 } else { b.h as i32 / 2 };
             b.text_over((b.w as i32 - width(s) as i32) / 2, y, s, rgb(theme::WHITE), attr::BOLD);
+            if self.herdr {
+                let s = tr(" coming from herdr? leave with q and run: sng import herdr ", " herdr から移すには、q で離れて sng import herdr ");
+                b.text_over((b.w as i32 - width(s) as i32) / 2, y + 1, s, rgb(theme::SLATE), 0);
+            }
         }
         // The opening begins in the dark.
         if self.scene.intro.is_none_or(|t| t > scene::FLASH + 0.5) || !self.alive() {
