@@ -1,217 +1,220 @@
 # SINGULARITY (`sng`)
 
-**日本語** | [English](README.en.md)
+**English** | [日本語](README.ja.md)
 
-複数の AI エージェントを同時に動かし、1 つの端末から見て、操作するためのツールです。
-トップ画面では、全エージェントの出力がブラックホールに吸い込まれていきます。カードをクリックすると、そのエージェントの端末をそのまま使えます。
+Run many AI coding agents at once, and watch and control all of them from one terminal.
+On the top screen, everything your agents write falls into a black hole. Click a card, and you are in that agent's real terminal.
 
-![20 体が動くトップ画面](docs/media/top.png)
+![The top screen with 20 agents](docs/media/top.png)
 
-- **20 セッションを流れるように捌く** — `space` で FLOW。返事待ちの端末が次々に開き、答えると自動で次へ進みます
-- **閉じても動き続ける** — エージェントは常駐サーバーの中で動きます。画面を閉じても、`sng` で元に戻れます
-- **再起動しても続きから** — PC の再起動や異常終了のあとも、`sng` を開けば全員が会話の続きから戻ります
-- **返事待ちを見逃さない** — 許可や質問で止まったエージェントは赤く脈打ち、通知が届き、質問の中身がカードに出ます
-- **中は普通の端末** — 演出がかかるのはトップ画面だけです。画面分割、スクロールバック、コピー、マウス、日本語入力が使えます
-- **飾りではなく本物のデータ** — 流れる文字は各エージェントが実際に出力した文字で、明るさと速さは出力量に連動します
-- **実行ファイル 1 つ** — Rust 製、約 3 MB。Linux / macOS / Windows
+- **Made for 20 sessions at a time** — press `space` for FLOW: the terminals that wait for you open one after another, and each answer takes you to the next
+- **Close it, and the agents go on** — they live in a background server. Run `sng` to get back to them
+- **Survives a reboot** — after a restart or a crash, `sng` brings everyone back with their conversations
+- **Nobody waits unnoticed** — an agent that needs a permission or an answer pulses red, sends a notification, and shows its question on its card
+- **Plain terminals inside** — the effects stay on the top screen. You get splits, scrollback, copying, the mouse and input methods
+- **Real data, not decoration** — the letters that fall are what the agents really wrote; brightness and speed follow the amount of output
+- **One program** — written in Rust, about 3 MB. Linux, macOS and Windows
 
-*画像のエージェントは模擬です。*
+*The pictures show simulated agents.*
 
-## 入れ方
+## Install
 
-Rust 1.89 以降と、動かしたいエージェント（Claude Code や Codex など）が必要です。
+You need Rust 1.89 or later, and the agents you want to run, such as [Claude Code](https://claude.com/claude-code) or [Codex](https://github.com/openai/codex).
 
 ```sh
 cargo install --locked --git https://github.com/t7kodama/sng sng
 sng
 ```
 
-トップ画面で `n` を押し、起動したいエージェントとフォルダを選びます。
+Press `n` on the top screen, and choose an agent and a folder.
 
-外からも起動できます。
+You can also start agents from outside:
 
 ```sh
-sng new -- claude                        # いまのフォルダで
+sng new -- claude                        # in the current folder
 sng new --name api --cwd ~/api -- codex
 sng ls
 sng kill api
-sng stop                                 # 全エージェントとサーバーを終了（次に開くと再開）
-sng stop --forget                        # 終了して、再開もしない
+sng stop                                 # ends all agents and the server; the next `sng` resumes them
+sng stop --forget                        # ends them for good
 ```
 
-`sng` を新しい版に入れ替えたときは、一度 `sng stop` が必要なことがあります（動いているエージェントも一度終わり、次に開くと再開します）。その場合は起動時に知らせます。
+After an update of `sng` you may have to run `sng stop` once. It tells you when it starts. Running agents end with it and are resumed the next time you open `sng`.
 
-## 言語
+## Language
 
-日本語と英語に対応しています。画面を開くたび、コマンドを実行するたびに、次の順で決めます。
+sng speaks English and Japanese. The first of these that says something decides:
 
-1. 設定の `lang`（`"ja"` または `"en"`。既定の `"auto"` なら次へ）
-2. 環境変数 `LC_ALL`、`LC_MESSAGES`、`LANG`（`C` や `POSIX` は言語の指定とみなしません）
-3. macOS と Windows の表示言語
-4. どれも分からなければ日本語
+1. `lang` in the configuration: `"en"` or `"ja"`. The default, `"auto"`, asks the others
+2. The environment: `LC_ALL`, `LC_MESSAGES`, `LANG`. `C` and `POSIX` do not count as a language
+3. On macOS and Windows, the display language
 
-日本語以外の言語の環境では英語になります。一度だけ切り替えるなら `LANG=en_US.UTF-8 sng` です。トップ画面の計器（`NEEDS YOU` など）と `sng ls` の表は、どちらの言語でも英語です。
+It is Japanese if that says Japanese, and English in every other case. In containers and over SSH, `LANG` is often not set; for Japanese, put `lang = "ja"` into the configuration there.
 
-## 終了や再起動のあと
+## Working through many sessions
 
-`sng stop`、PC の再起動、異常終了のあとに `sng` を開くと、前回の状態に戻ります。
+The lower part of the top screen lists the agents that wait for you, the most urgent first: name, task, how long they have been waiting, and what they want.
 
-- **戻るもの**: タブ、分割、フォルダ、名前、エージェントの会話、起動時の設定（`--model`、権限モードなど）。シェルは同じフォルダで新しく開きます
-- **途中で止まったエージェント**は「作業の途中で止まりました」などの理由つきで待ち列に並びます。`space`（FLOW）で順に「続けて」と伝えられます
-- 起動時に渡した指示文は、二重に実行されないよう繰り返しません。シェルで動いていたコマンドも実行しません
-- 自分で閉じたもの（`x`、`sng kill`）は戻りません。エージェント自身が終了した場合は、20 秒ほどは「シャットダウン中かもしれない」とみなして記録に残します
-- 会話の見分け方は、Claude Code はフック、Codex は Codex 自身の記録（`~/.codex/sessions`、読むだけ）です。同じフォルダに複数いて区別できないときは、推測せず選択画面を出します
-- フォルダが無い、または同じ会話を別の場所で開いているときは起動せず、画面で知らせて 3 回目まで記録に残します
-- 記録は本人だけが読めるファイル（`session.json`）に置きます。環境変数や、シェルで実行したコマンドは含みません
-
-再開が不要なら、設定で `restore = false` にします。
-
-## herdr から移る
-
-```sh
-sng import herdr --dry-run    # 何がどう移るかを見るだけ
-sng import herdr              # 一覧を確認してから移す
-```
-
-タブ、分割、フォルダ、名前をそのまま作り、エージェントは**会話の続きから**再開します（`claude --resume` など、エージェント自身の機能を使います）。
-
-- **herdr が動いているうちに、別の端末で実行してください。** herdr の連携機能を入れていないエージェントは、動いている間しか見分けられません
-- 同じ会話を 2 か所で動かさないため、確認のあと herdr を止めます。作業中のエージェントは中断されるので、一段落してからが安全です
-- 移らないもの: シェルで動いていたプログラム、画面の履歴、起動時の引数（`--model` など）
-- 会話を特定できないとき、同じフォルダに同じ種類が 1 体なら最新の会話を開き、2 体以上なら選択画面を出します
-- herdr のファイルは読むだけです。`sng stop --forget` のあと `herdr` を起動すれば元に戻ります。両方を同時には使わないでください
-- 名前付きのセッションは `--session 名前`、シェルが要らなければ `--agents-only`
-
-## 多数のセッションを捌く
-
-トップ画面の下側に、待っているエージェントが急ぐ順に並びます。名前、作業の題名、待ち時間、何を求めているかが読めます。
-
-**FLOW**（トップ画面で `space`）は、この列を上から順に片付けるモードです。
+**FLOW** (`space` on the top screen) takes you through this list from the top.
 
 ![FLOW](docs/media/flow.png)
 
-1. いちばん急ぐ相手の**本物の端末**が開きます。許可の選択も、`/` コマンドも、いつもどおり使えます
-2. 答えて相手が動き出すと、次の相手が自動で開きます
-3. ほかに誰も待っていなければ、4 秒ほどその場に留まってからトップ画面に戻ります。次の返事待ちが出たら、また開きます
+1. The **real terminal** of the most urgent agent opens. Choose in its dialogs and use its `/` commands as always
+2. Once you have answered and it is back at work, the next one opens
+3. If nobody else is waiting, FLOW stays for about 4 seconds and returns to the top screen. It opens the next agent as soon as one needs you
 
-| FLOW 中 | |
+| In FLOW | |
 |---|---|
-| `ctrl+]` | 答えずに次へ。読み終えた完了（1 秒以上表示したもの）は片付き、それ以外は列の最後へ回る |
-| `ctrl+b u` / `ctrl+b l` | 1 つ前へ戻る / 後回しにする |
-| `ctrl+b f` / `ctrl+b space` | FLOW の入切 / トップ画面へ（FLOW も終わる） |
+| `ctrl+]` | Next, without an answer. A finished agent whose screen you had open for a second or more is settled; all others go to the end of the line |
+| `ctrl+b u` / `ctrl+b l` | One back / keep this one for later |
+| `ctrl+b f` / `ctrl+b space` | FLOW on or off / top screen, which also ends FLOW |
 
-順番は、作業が止まっている質問・許可待ちが先、完了が後で、それぞれ待ちの長い順です。
+Agents that are stuck on a question or a permission come first, finished ones after them, and in both groups the one that has waited longest leads.
 
-画面が替わる瞬間の打ち間違いが別のエージェントに届かないよう、次の守りがあります。捨てたことは画面に出ます。
+When the screen changes while you type, your keys must not reach the wrong agent. These rules see to that, and sng tells you whenever it has dropped something:
 
-- 打鍵が 0.5 秒止まるまで切り替えない。同じ相手がすぐ次の質問を出したら、移らずに留まる
-- **送っていない文がある間は、何秒考えても切り替えない。** Claude Code と Codex の入力欄を画面から直接読んで判断します。帯に「✎ 未送信の文があります」と出ます
-- 選択中、過去の出力を読んでいる間、分割した隣のペインを使っている間（10 秒）は切り替えない
-- 新しい画面が出てから 0.5 秒以内に打ち始めた文字、クリック、`ctrl+]` は、手が止まるまで捨てる
-- **自動で開いた許可ダイアログに、いきなり文を打ち始めたら捨てる。** 文の最後の `enter` が承認になるのを防ぎます。数字・矢印・1 文字の選択（`y` など）は通ります。文で答える質問には、もう一度打てば届きます
-- 日本語入力は確定した瞬間にまとめて届くので、文字数から書き始めを推定し、切り替え前に書き始めた文なら捨てる
-- 別のウィンドウの `sng` で開いている相手は、自動では開かない
+- It does not switch until you have stopped typing for 0.5 seconds. If the same agent asks again right away, it stays there
+- **It does not switch while there is text you have not sent**, however long you think about it. sng reads the input box of Claude Code and Codex from the screen, and shows "✎ not sent yet" in the bar
+- It does not switch while you select text, read earlier output, or use another pane of a split (10 seconds)
+- Keys, clicks and `ctrl+]` in the first 0.5 seconds of a new screen are dropped until your hands rest
+- **If you start typing a sentence into a permission dialog that FLOW has opened, it is dropped.** Otherwise the `enter` at its end would approve the request. Numbers, arrows and single letters such as `y` go through. If the question wants a sentence, type it once more
+- Input methods deliver a whole phrase at once. From its length, sng estimates when you began, and drops it if that was before the switch
+- It does not open an agent that is on screen in another `sng` window
 
-それでも防げないのは、画面が替わったことに気づかないまま 0.5 秒以上たって、完了した相手の入力欄に新しく文を打ち、`enter` まで押した場合です。帯の名前が光っている相手を見てから打ってください。
+One case remains: you do not notice the switch, and more than half a second later you type a new text into the input box of a finished agent and press `enter`. Look at the name that lights up in the bar before you type.
 
-このほか、多数を扱うときに使うもの:
+Also useful with many agents:
 
-| トップ画面 | |
+| Top screen | |
 |---|---|
-| `/` | 名前、題名、フォルダ、要旨から検索して開く |
-| `1`–`99` | 番号で開く。10 体以上では 2 桁目を少し待ち、遅れて届いた数字や、番号の直後の `enter` は端末に渡しません |
-| `m` / `a` | 選んだ相手に印 / 手の空いた全員に印 |
-| `i` | 印を付けた全員に同じ指示を送る。宛先は入力欄の上に出ます。送る直前と確定の直前に相手の画面を確かめ、質問中の相手とシェルには送らず、送らなかった相手を知らせます |
+| `/` | Find an agent by name, task, folder or message |
+| `1`–`99` | Open by number. With ten or more agents, sng waits a moment for a second digit. A digit that comes too late, or an `enter` right after the number, does not reach the terminal |
+| `m` / `a` | Mark the selected agent / mark everyone who is free |
+| `i` | Send one instruction to everyone marked. The recipients are shown above the input. sng looks at each screen before it types and again before it confirms, leaves out shells and agents that are asking something, and tells you who did not get it |
 
-エージェントが増えてカードに中身を書く場所が足りなくなるか、演出の半分以上が隠れるか、CPU の空きが無くなると、演出を自動で休止し、画面全体をカードと待ち列に使います。端末 200×55 文字なら、およそ 40 体までは演出が動きます。体数が減るか CPU に余裕が戻ると、演出も戻ります。常に動かすなら設定で `auto_calm = false` にしてください。
+The effects pause by themselves when the cards run out of room for text, when more than half of the effects would be hidden, or when the CPU is busy. The whole screen then belongs to the cards and the list. In a terminal of 200×55 characters, the effects run with up to about 40 agents. They return when there is room again. To keep them running, set `auto_calm = false`.
 
-上部の `LOAD` は稼働率、`OLDEST` はいちばん長い待ち時間です。通知は 8 秒に 1 回までにまとめます。FLOW の画面を見ている間は鳴らさず、ほかのウィンドウへ移ると、残っている返事待ちを知らせます。
+`LOAD` at the top is the share of agents at work, `OLDEST` the longest wait. Notifications come at most once in 8 seconds. While you look at FLOW there are none; when you turn to another window, you hear about those who still wait.
 
-まとめて起動するときは、シェルから回せます。
+To start many at once, use your shell:
 
 ```sh
 for d in ~/work/*/; do sng new --cwd "$d" -- claude; done
 ```
 
-## 操作
+## Keys
 
-| トップ画面 | |
+| Top screen | |
 |---|---|
-| クリック / 番号 / 矢印 + `enter` | エージェントの端末へ |
-| `space` | FLOW を始める / 止める |
-| `n` `x` `r` | 起動 / 終了 / 名前を変更 |
-| `b` | 次の返事待ちへ |
-| `f` | 演出の強さ（off → low → high → max） |
-| `?` / `q` | 操作一覧 / 離れる（エージェントは動き続ける） |
+| Click / number / arrows and `enter` | Open the agent's terminal |
+| `space` | Start or stop FLOW |
+| `n` `x` `r` | New / end / rename |
+| `b` | The next one who needs you |
+| `f` | Strength of the effects (off → low → high → max) |
+| `?` / `q` | All keys / leave; the agents go on |
 
-| 端末の中（`ctrl+b` に続けて） | |
+| In a terminal, after `ctrl+b` | |
 |---|---|
-| `space` または左上のロゴをクリック | トップ画面へ |
-| 番号 `n` `p` `b` `/` / 上の帯をクリック | 別のエージェントへ（番号、次、前、返事待ち、検索） |
-| `%` `"` | 左右 / 上下に分割（境界はドラッグで動く） |
-| 矢印 `o` `z` | ペインの移動 / 一時的に全画面 |
-| `pgup`、ホイール | さかのぼる |
-| `d` | 離れる |
-| `ctrl+b` | `ctrl+b` そのものを送る |
+| `space`, or click the logo at the top left | Top screen |
+| Number `n` `p` `b` `/`, or click the bar | Another agent: by number, next, previous, waiting, find |
+| `%` `"` | Split side by side / stacked. Drag the border to resize |
+| Arrows `o` `z` | Go to another pane / zoom |
+| `pgup`, or the wheel | Scroll back |
+| `d` | Leave |
+| `ctrl+b` | Send `ctrl+b` itself |
 
-ドラッグで選択し、離すとコピーされます。ダブルクリックは単語、トリプルクリックは行です。アプリがマウスを使っているときは `shift` を押しながら選択します。
+Drag to select; releasing the button copies. A double click selects a word, a triple click a line. Where a program uses the mouse itself, hold `shift`.
 
-## 設定
+## After a stop or a reboot
 
-[`config.example.toml`](config.example.toml) に全項目と既定値があります。置き場所は次のとおりです。
+After `sng stop`, a reboot or a crash, `sng` puts everything back in place.
 
-- Linux / macOS: `~/.config/sng/config.toml`
-- Windows: `%APPDATA%\sng\config.toml`
+- **What comes back:** tabs, splits, folders, names, the agents' conversations, and the options they were started with, such as `--model` or the permission mode. Shells open anew in the same folder
+- **Agents that were interrupted** join the waiting list with the reason, for example "stopped in the middle of its work". Go through them with FLOW and tell them to continue
+- A prompt on the command line is not repeated, so no work is done twice. Commands that ran in a shell are not run again either
+- What you ended yourself (`x`, `sng kill`) stays ended. If an agent ends on its own, it is kept on record for about 20 seconds, because the machine may be shutting down
+- Claude Code's conversations are known from hooks, Codex's from its own records in `~/.codex/sessions`, which sng only reads. If several agents share a folder and cannot be told apart, sng does not guess: it opens the agent's list of conversations
+- If a folder is missing, or the conversation is open somewhere else, the agent is not started. sng says so and tries again, three times in all
+- The record is a file only you can read (`session.json`). It contains neither environment variables nor commands you ran in a shell
 
-## 状態の見分け方
+If you do not want this, set `restore = false`.
 
-| 印 | 状態 | |
-|---|---|---|
-| `●` | working | 作業中 |
-| `▲` | blocked | 人の返事を待っている |
-| `◆` | done | 終わったが、まだ見ていない |
-| `○` | idle | 次の指示を待っている |
-| `■` | shell | エージェントではない普通の端末 |
-| `×` | exited | 異常終了、または結果が残っているコマンド |
-
-Claude Code と Codex は、端末タイトルと画面下部の文字から状態を判断します。シェルの中で `claude` と打った場合も認識します。
-
-`sng` から起動した Claude Code には、`--settings` でそのセッション限りのフックを渡します。使用中のツールやサブエージェントを知るためで、**あなたの Claude の設定ファイルは変更しません**。不要なら `claude_hooks = false` にします。
-
-画面の「SINGULARITY INDEX」は、作業中の台数と出力量から計算した演出用の目盛りです。知能を測ったものではありません。
-
-## 知っておくこと
-
-- **確認の範囲**: Linux は本物の Claude Code と Codex で確認しました（AI の応答は模擬）。macOS と Windows は、本物の実行ファイルを動かす自動テストが中心で、手での確認はほとんどできていません
-- 24 ビットカラーの端末を推奨します（Windows Terminal、iTerm2、Ghostty、WezTerm、kitty など）。それ以外では 256 色になります
-- 背景が明るい端末では `force_dark = true` を試してください
-- Windows では、`shift+enter` が端末から届かないことがあります
-- 使っていたペインが終わった直後の打鍵は、手が止まるまで（0.7 秒）無視します。別のエージェントへの誤操作を防ぐためです
-- SSH 先のマシンの統合、プラグイン、エージェント同士の連携はありません
-
-## 仕組み
-
-```
-sng（画面） ──ソケット── sng server（常駐） ──PTY── claude / codex / シェル …
-```
-
-サーバーが PTY と端末エミュレータ（alacritty_terminal）を持ち、変わった行だけを画面側へ送ります。画面側が遅れても、途中を飛ばして最新だけを受け取ります。通信はこのマシンの中だけです。Linux と macOS は本人だけが読めるフォルダの中のソケット、Windows は起動ごとの合言葉で守ったループバック接続を使います。
-
-ブラックホールは、画面の大きさが決まったときに光の経路（シュワルツシルト時空の測地線）を 1 度だけ計算し、以後は毎コマ円盤の模様を引くだけにしています。
-
-## 開発
+## Moving from herdr
 
 ```sh
-cargo test                       # 本物のサーバーと端末を動かすテストを含む
-cargo clippy --all-targets
-cargo build --release --workspace
-tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # 模擬エージェントで撮影（要 ffmpeg）
+sng import herdr --dry-run    # only shows what would move, and how
+sng import herdr              # shows it, asks, and moves
 ```
 
-push のたびに Linux で試験します。macOS と Windows の試験と、3 OS 分の実行ファイルの作成は手動です（GitHub の Actions → ci → Run workflow、または `gh workflow run ci`）。
+This recreates your tabs, splits, folders and names from [herdr](https://github.com/herdrdev/herdr), and the agents **go on with their conversations**. It uses the agents' own means for that, such as `claude --resume`.
 
-設計は [`docs/superpowers/specs`](docs/superpowers/specs)、Windows 実機での確認手順は [`docs/windows-test.md`](docs/windows-test.md) にあります。
+- **Run it while herdr is running, in a terminal outside of herdr.** Without herdr's integrations, agents can be recognized only while they run
+- The same conversation must not go on in two places, so sng stops herdr after you have confirmed. Agents at work are interrupted; it is better to wait for them
+- Not moved: programs running in shells, screen history, and options such as `--model`
+- If a conversation cannot be determined, sng opens the latest one, or the list to choose from if the folder has several agents of that kind
+- sng only reads herdr's files. To go back, run `sng stop --forget` and then `herdr`. Do not use both at the same time
+- For a named session add `--session NAME`; to leave the shells behind, `--agents-only`
 
-## 謝辞
+## Configuration
 
-機能の構成と、Claude Code / Codex の状態を見分ける手がかりは [herdr](https://github.com/herdrdev/herdr)（Apache-2.0）から学びました。
+[`config.example.toml`](config.example.toml) lists all settings with their defaults. The file goes here:
+
+- Linux and macOS: `~/.config/sng/config.toml`
+- Windows: `%APPDATA%\sng\config.toml`
+
+## What the signs mean
+
+| Sign | State | |
+|---|---|---|
+| `●` | working | At work |
+| `▲` | blocked | Waits for your answer |
+| `◆` | done | Has finished, and you have not looked yet |
+| `○` | idle | Waits for the next instruction |
+| `■` | shell | A plain terminal without an agent |
+| `×` | exited | Has failed, or is a command whose result is still there |
+
+For Claude Code and Codex, sng reads the state from the terminal title and the bottom of the screen. It also notices a `claude` you typed into a shell.
+
+Claude Code sessions started by `sng` get hooks for that session through `--settings`, so that sng knows about tools and subagents. **Your own Claude settings are not changed.** To do without, set `claude_hooks = false`.
+
+The "SINGULARITY INDEX" is part of the show: a gauge made from the number of agents at work and their output. It does not measure intelligence.
+
+## Good to know
+
+- **How well it is tested:** on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
+- A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
+- With a light background, try `force_dark = true`
+- On Windows, some terminals do not pass on `shift+enter`
+- When the pane you are using ends, keys are ignored until your hands rest (0.7 seconds), so that they do not reach another agent
+- There is no support for agents on other machines over SSH, no plugins, and no way for agents to talk to each other
+
+## How it works
+
+```
+sng (screen) ──socket── sng server (background) ──PTY── claude / codex / shell …
+```
+
+The server owns the PTYs and the terminal emulators (alacritty_terminal), and sends the screen only the lines that have changed. A slow screen skips ahead to the latest state. sng itself talks to nobody outside this machine: on Linux and macOS through a socket in a folder only you can read, on Windows through a loopback connection protected by a token that is new at every start.
+
+The paths of light around the black hole (geodesics of Schwarzschild spacetime) are computed once for each size of the screen. After that, a frame only looks up the pattern of the disk.
+
+## Development
+
+```sh
+cargo test                       # includes tests that run the real server in real terminals
+cargo clippy --all-targets
+cargo build --release --workspace
+LANG=en_US.UTF-8 tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # films simulated agents; needs ffmpeg
+```
+
+Every push is tested on Linux. The tests on macOS and Windows, and the programs for all three systems, are started by hand: Actions → ci → Run workflow, or `gh workflow run ci`.
+
+The design notes in [`docs/superpowers/specs`](docs/superpowers/specs) are in Japanese.
+
+## Thanks
+
+The set of features, and the clues that tell what Claude Code and Codex are doing, were learned from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
+
+## License
+
+[MIT](LICENSE)

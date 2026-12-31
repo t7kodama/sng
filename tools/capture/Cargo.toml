@@ -2,6 +2,7 @@
 name = "capture"
 version = "0.0.0"
 edition = "2021"
+license = "MIT"
 publish = false
 description = "Development only: films sng in a virtual terminal, and an actor that plays an agent."
 

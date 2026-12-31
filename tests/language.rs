@@ -91,14 +91,14 @@ fn the_help_names_the_same_commands_in_both_languages() {
 /// Where the environment says nothing, macOS and Windows are asked; Linux has nobody else.
 #[test]
 #[cfg(target_os = "linux")]
-fn without_a_word_from_the_environment_it_is_japanese() {
+fn without_a_word_from_the_environment_it_is_english() {
     let s = Server::with(&[], AUTO);
     for silent in ["", "C", "POSIX", "C.UTF-8"] {
         let o = s.command(&["help"]).env("LC_ALL", silent).env_remove("LC_MESSAGES").env_remove("LANG").output().unwrap();
-        assert!(japanese(&String::from_utf8(o.stdout).unwrap()), "{silent:?}");
+        assert!(!japanese(&String::from_utf8(o.stdout).unwrap()), "{silent:?}");
     }
-    let o = s.command(&["help"]).env("LC_ALL", "C.UTF-8").env_remove("LC_MESSAGES").env("LANG", EN).output().unwrap();
-    assert!(!japanese(&String::from_utf8(o.stdout).unwrap()), "a later variable may know better");
+    let o = s.command(&["help"]).env("LC_ALL", "C.UTF-8").env_remove("LC_MESSAGES").env("LANG", JA).output().unwrap();
+    assert!(japanese(&String::from_utf8(o.stdout).unwrap()), "a later variable may know better");
 }
 
 #[test]

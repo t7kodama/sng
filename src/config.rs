@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_example_shows_the_defaults() {
-        for example in [include_str!("../config.example.toml"), include_str!("../config.example.en.toml")] {
+        for example in [include_str!("../config.example.toml"), include_str!("../config.example.ja.toml")] {
             assert_eq!(Config::parse(example), Ok(Config::default()));
             for (key, _) in toml::from_str::<toml::Table>(include_str!("../config.example.toml")).unwrap() {
                 assert!(example.contains(&format!("\n{key} = ")) || key == "agents", "{key} is missing");

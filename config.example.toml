@@ -1,23 +1,23 @@
-# 置き場所: Linux/macOS は ~/.config/sng/config.toml、Windows は %APPDATA%\sng\config.toml
-# すべて省略できます。値は既定値です。
+# Goes to ~/.config/sng/config.toml on Linux and macOS, %APPDATA%\sng\config.toml on Windows.
+# Everything is optional. These are the defaults.
 
-prefix = "ctrl+b"        # ターミナルの中で操作を始めるキー。2 度押しでそのまま送る
-next = "ctrl+]"          # FLOW で、答えずに次へ進むキー
-fx = "high"              # 演出の強さ: "off" "low" "high" "max"（トップ画面の f でも切り替え）
-auto_calm = true         # 体数が多くて場所が足りないとき、CPU が足りないときに、演出を休止して操作画面を優先する
-fps = 0                  # トップ画面の毎秒コマ数。0 は fx に応じて 15 / 30 / 60
-intro = true             # 起動時のオープニング
-lang = "auto"            # 言語: "ja" "en"  "auto" は環境に合わせる（不明なら日本語）
-colors = "auto"          # "auto" "true"（24 ビット） "256"。SSH 先で色が粗いときは "true"
-force_dark = false       # 明るい背景の端末で文字が読みにくいときは true
-notify = "desktop"       # 返事待ちの通知: "desktop"（ベル + デスクトップ通知） "bell" "off"
-clipboard = true         # 使用中のペインのアプリに、クリップボードへの書き込み（OSC 52）を許す
-claude_hooks = true      # sng から起動した Claude Code に、そのセッション限りのフックを渡す
-restore = true           # 終了や再起動のあと sng を開くと、エージェントを会話の続きから再開する
-shell = []               # シェルのコマンド。空ならシステムの既定。例: ["fish"] ["pwsh.exe"]
-scrollback = 10000       # さかのぼれる行数
+prefix = "ctrl+b"        # starts a command inside a terminal; press it twice to send it on
+next = "ctrl+]"          # in FLOW: go on to the next agent without an answer
+fx = "high"              # effects: "off" "low" "high" "max" (or press f on the top screen)
+auto_calm = true         # pause the effects while the cards need the room or the CPU is busy
+fps = 0                  # frames per second of the top screen; 0 is 15, 30 or 60, depending on fx
+intro = true             # play the opening
+lang = "auto"            # "en" "ja"; "auto" follows the system, and is English if that says nothing
+colors = "auto"          # "auto" "true" (24 bit) "256"; try "true" if colors look coarse over SSH
+force_dark = false       # for terminals with a light background where text is hard to read
+notify = "desktop"       # when an agent needs you: "desktop" (bell and notification) "bell" "off"
+clipboard = true         # let programs in the pane you use write to the clipboard (OSC 52)
+claude_hooks = true      # give Claude Code hooks, for the sessions started by sng only
+restore = true           # after a stop or a reboot, start the agents again with their conversations
+shell = []               # command of the shell, such as ["fish"]; empty is the default of the system
+scrollback = 10000       # lines to scroll back
 
-# 起動ダイアログの一覧。書くと既定の 3 つを置き換えます。command が空ならシェル
+# What the launch dialog offers. Your list replaces these three. No command: a shell.
 [[agents]]
 name = "Claude Code"
 command = ["claude"]

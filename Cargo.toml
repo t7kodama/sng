@@ -4,6 +4,8 @@ version = "0.1.0"
 rust-version = "1.89"
 edition = "2021"
 description = "SINGULARITY — run a swarm of AI coding agents from one overwhelming terminal"
+license = "MIT"
+repository = "https://github.com/t7kodama/sng"
 publish = false
 
 [lib]

@@ -1,0 +1,31 @@
+# 置き場所: Linux/macOS は ~/.config/sng/config.toml、Windows は %APPDATA%\sng\config.toml
+# すべて省略できます。値は既定値です。
+
+prefix = "ctrl+b"        # ターミナルの中で操作を始めるキー。2 度押しでそのまま送る
+next = "ctrl+]"          # FLOW で、答えずに次へ進むキー
+fx = "high"              # 演出の強さ: "off" "low" "high" "max"（トップ画面の f でも切り替え）
+auto_calm = true         # 体数が多くて場所が足りないとき、CPU が足りないときに、演出を休止して操作画面を優先する
+fps = 0                  # トップ画面の毎秒コマ数。0 は fx に応じて 15 / 30 / 60
+intro = true             # 起動時のオープニング
+lang = "auto"            # 言語: "ja" "en"  "auto" は環境に合わせる（不明なら英語）
+colors = "auto"          # "auto" "true"（24 ビット） "256"。SSH 先で色が粗いときは "true"
+force_dark = false       # 明るい背景の端末で文字が読みにくいときは true
+notify = "desktop"       # 返事待ちの通知: "desktop"（ベル + デスクトップ通知） "bell" "off"
+clipboard = true         # 使用中のペインのアプリに、クリップボードへの書き込み（OSC 52）を許す
+claude_hooks = true      # sng から起動した Claude Code に、そのセッション限りのフックを渡す
+restore = true           # 終了や再起動のあと sng を開くと、エージェントを会話の続きから再開する
+shell = []               # シェルのコマンド。空ならシステムの既定。例: ["fish"] ["pwsh.exe"]
+scrollback = 10000       # さかのぼれる行数
+
+# 起動ダイアログの一覧。書くと既定の 3 つを置き換えます。command が空ならシェル
+[[agents]]
+name = "Claude Code"
+command = ["claude"]
+
+[[agents]]
+name = "Codex"
+command = ["codex"]
+
+[[agents]]
+name = "Shell"
+command = []

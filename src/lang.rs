@@ -23,13 +23,13 @@ pub fn is_japanese() -> bool {
 }
 
 /// The first variable that names a language decides, then the system. Where nobody says
-/// anything, as in many containers, it is Japanese. Any other language gets English.
+/// anything, as in many containers, it is English, and so it is for any other language.
 fn prefers_japanese(vars: &[String], system: impl Fn() -> Option<String>) -> bool {
     let language = |locale: &str| {
         let l = locale.split(['_', '-', '.', '@']).next().unwrap_or_default().to_lowercase();
         (!matches!(l.as_str(), "" | "c" | "posix")).then_some(l)
     };
-    vars.iter().find_map(|v| language(v)).or_else(|| language(&system()?)).is_none_or(|l| l == "ja")
+    vars.iter().find_map(|v| language(v)).or_else(|| language(&system()?)).is_some_and(|l| l == "ja")
 }
 
 /// Picks one of two texts.
@@ -101,11 +101,11 @@ mod tests {
             (["", "", "fr_FR@euro"], None, false),
             (["", "", "jav_ID"], None, false),
             // These name no language.
-            (["C.UTF-8", "", "en_US.UTF-8"], None, false),
+            (["C.UTF-8", "", "ja_JP.UTF-8"], None, true),
             (["", "", "C.UTF-8"], Some("en-US"), false),
             (["", "", "POSIX"], Some("ja-JP"), true),
-            (["", "", ""], None, true),
-            (["C", "", ""], None, true),
+            (["", "", ""], None, false),
+            (["C", "", ""], None, false),
         ] {
             assert_eq!(ja(vars, system), want, "{vars:?} {system:?}");
         }
