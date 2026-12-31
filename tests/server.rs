@@ -47,15 +47,14 @@ fn a_turning_spinner_is_no_news_but_a_new_topic_is() {
     let agent = script(
         s.path(),
         "claude",
-        r#"for i in 1 2 3 4 5 6 7 8 9 10; do
-  printf '\033]0;\342\240\202 job\007'; sleep 0.05; printf '\033]0;\342\240\220 job\007'; sleep 0.05
-done
+        r#"for a in 0 1 2; do for b in 0 1 2 3 4 5 6 7; do printf "\033]0;\342\240\2$a$b job\007"; sleep 0.1; done; done
 echo turned; read x; printf '\033]0;\342\240\220 next\007'; sleep 60"#,
     );
     let mut c = s.client();
     let p = c.spawn(&[agent.to_str().unwrap()]);
     let states = states_until(&mut c, |c| c.screens.get(&p).is_some_and(|s| s[0] == "turned"));
-    assert!(states < 10, "{states} states for 20 pictures");
+    // The scanner has its own news twice a second.
+    assert!(states < 15, "{states} states for 24 pictures");
     assert_eq!(c.pane(p).unwrap().topic, "job");
     c.type_in(p, "\r");
     c.until("the new topic", |c| c.pane(p).unwrap().topic == "next");
