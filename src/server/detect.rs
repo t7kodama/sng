@@ -62,7 +62,8 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
         return Some(Status::Working);
     }
     let bottom = tail(screen, 24);
-    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| has(&bottom, s)) {
+    let small = bottom.join("\n").to_lowercase();
+    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| small.contains(s)) {
         return Some(Status::Blocked);
     }
     if bottom.iter().any(|l| l.contains(" to interrupt)") && l.trim_start().starts_with(['•', '◦'])) {
