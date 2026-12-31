@@ -176,6 +176,22 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(claude("✳ Fix login", CLAUDE_QUESTION), Some(Status::Blocked));
     }
 
+    /// The server does not send a title to its clients if it reads like the one before.
+    #[test]
+    fn titles_that_read_the_same_do_so_on_every_screen() {
+        let titles = ["", "job", "✳ job", "⠂ job", "⠐ job", "◐ job", "⠧ job | web", "[ ! ] Action Required | web"];
+        let screens = ["", CLAUDE_IDLE, CLAUDE_WORKING, CLAUDE_PERMISSION, CLAUDE_QUESTION, "› Ask", "• Working (1s • esc to interrupt)", "Allow command?"].map(lines);
+        for kind in [Kind::Claude, Kind::Codex, Kind::Other] {
+            for (a, b) in titles.iter().flat_map(|a| titles.iter().map(move |b| (a, b))) {
+                if detect(&kind, a, &[]) == detect(&kind, b, &[]) {
+                    for s in &screens {
+                        assert_eq!(detect(&kind, a, s), detect(&kind, b, s), "{kind:?} {a:?} {b:?} {s:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn claude_trust_dialog_is_blocked() {
         let s = "\

@@ -18,6 +18,49 @@ fn spawn_type_and_see_output() {
     assert!(c.events.iter().any(|e| e.0 == p && matches!(e.1, Event::Spawned { .. })));
 }
 
+/// Counts how often the whole state arrives until something has happened.
+fn states_until(c: &mut Client, ok: impl Fn(&Client) -> bool) -> usize {
+    let (mut n, start) = (0, Instant::now());
+    while !ok(c) {
+        assert!(start.elapsed() < Duration::from_secs(8), "{:#?}\n{:#?}", c.state, c.screens);
+        n += matches!(c.recv(), ServerMsg::State(_)) as usize;
+    }
+    n
+}
+
+#[test]
+fn typing_is_no_news() {
+    let s = Server::start();
+    let mut c = s.client();
+    let p = c.spawn(&["cat"]);
+    let mut states = 0;
+    for n in 1..=20 {
+        c.type_in(p, "x");
+        states += states_until(&mut c, |c| c.screens.get(&p).is_some_and(|s| s[0].len() == n));
+    }
+    assert!(states < 10, "{states} states for 20 keys");
+}
+
+#[test]
+fn a_turning_spinner_is_no_news_but_a_new_topic_is() {
+    let s = Server::start();
+    let agent = script(
+        s.path(),
+        "claude",
+        r#"for i in 1 2 3 4 5 6 7 8 9 10; do
+  printf '\033]0;\342\240\202 job\007'; sleep 0.05; printf '\033]0;\342\240\220 job\007'; sleep 0.05
+done
+echo turned; read x; printf '\033]0;\342\240\220 next\007'; sleep 60"#,
+    );
+    let mut c = s.client();
+    let p = c.spawn(&[agent.to_str().unwrap()]);
+    let states = states_until(&mut c, |c| c.screens.get(&p).is_some_and(|s| s[0] == "turned"));
+    assert!(states < 10, "{states} states for 20 pictures");
+    assert_eq!(c.pane(p).unwrap().topic, "job");
+    c.type_in(p, "\r");
+    c.until("the new topic", |c| c.pane(p).unwrap().topic == "next");
+}
+
 #[test]
 fn works_over_tcp() {
     let s = Server::with(&[("SNG_TRANSPORT", "tcp")], "");
