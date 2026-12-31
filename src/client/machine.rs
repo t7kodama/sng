@@ -52,8 +52,9 @@ mod tests {
         let mut m = Machine::default();
         let start = Instant::now();
         assert_eq!(m.load(start), 0.0);
+        let work = Instant::now(); // the first reading alone can take half a second
         let threads: Vec<_> = (0..std::thread::available_parallelism().map_or(2, |n| n.get()))
-            .map(|_| std::thread::spawn(move || while start.elapsed() < Duration::from_millis(700) {}))
+            .map(|_| std::thread::spawn(move || while work.elapsed() < Duration::from_millis(700) {}))
             .collect();
         threads.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(m.load(start + Duration::from_secs(1)), 0.0, "not before its time");
