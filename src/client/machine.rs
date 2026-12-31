@@ -1,5 +1,7 @@
 //! How busy this machine is.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
@@ -24,6 +26,21 @@ impl Machine {
         }
         self.load
     }
+}
+
+/// Keeps the load up to date on a thread of its own, as the bits of an `f32`: the first
+/// reading takes half a second on Windows, and the first frame should not wait for it.
+pub fn watch() -> Arc<AtomicU32> {
+    let load = Arc::new(AtomicU32::new(0));
+    let out = load.clone();
+    std::thread::spawn(move || {
+        let mut machine = Machine::default();
+        loop {
+            out.store(machine.load(Instant::now()).to_bits(), Ordering::Relaxed);
+            std::thread::sleep(EVERY);
+        }
+    });
+    load
 }
 
 #[cfg(test)]
