@@ -1,5 +1,7 @@
 # SINGULARITY (`sng`)
 
+**日本語** | [English](README.en.md)
+
 複数の AI エージェントを同時に動かし、1 つの端末から見て、操作するためのツールです。
 トップ画面では、全エージェントの出力がブラックホールに吸い込まれていきます。カードをクリックすると、そのエージェントの端末をそのまま使えます。
 
@@ -11,12 +13,16 @@
 - **返事待ちを見逃さない** — 許可や質問で止まったエージェントは赤く脈打ち、通知が届き、質問の中身がカードに出ます
 - **中は普通の端末** — 演出がかかるのはトップ画面だけです。画面分割、スクロールバック、コピー、マウス、日本語入力が使えます
 - **飾りではなく本物のデータ** — 流れる文字は各エージェントが実際に出力した文字で、明るさと速さは出力量に連動します
-- **実行ファイル 1 つ** — Rust 製、約 2 MB。Linux / macOS / Windows
+- **実行ファイル 1 つ** — Rust 製、約 3 MB。Linux / macOS / Windows
+
+*画像のエージェントは模擬です。*
 
 ## 入れ方
 
+Rust 1.89 以降と、動かしたいエージェント（Claude Code や Codex など）が必要です。
+
 ```sh
-cargo install --path .   # Rust 1.89 以降
+cargo install --locked --git https://github.com/t7kodama/sng sng
 sng
 ```
 
@@ -35,7 +41,7 @@ sng stop --forget                        # 終了して、再開もしない
 
 `sng` を新しい版に入れ替えたときは、一度 `sng stop` が必要なことがあります（動いているエージェントも一度終わり、次に開くと再開します）。その場合は起動時に知らせます。
 
-## 言語 / Language
+## 言語
 
 日本語と英語に対応しています。画面を開くたび、コマンドを実行するたびに、次の順で決めます。
 
@@ -45,8 +51,6 @@ sng stop --forget                        # 終了して、再開もしない
 4. どれも分からなければ日本語
 
 日本語以外の言語の環境では英語になります。一度だけ切り替えるなら `LANG=en_US.UTF-8 sng` です。トップ画面の計器（`NEEDS YOU` など）と `sng ls` の表は、どちらの言語でも英語です。
-
-*English: sng follows `LANG` and the display language of the system. To choose it yourself, put `lang = "en"` into the configuration file.*
 
 ## 終了や再起動のあと
 
@@ -178,6 +182,7 @@ Claude Code と Codex は、端末タイトルと画面下部の文字から状�
 
 ## 知っておくこと
 
+- **確認の範囲**: Linux は本物の Claude Code と Codex で確認しました（AI の応答は模擬）。macOS と Windows は、本物の実行ファイルを動かす自動テストが中心で、手での確認はほとんどできていません
 - 24 ビットカラーの端末を推奨します（Windows Terminal、iTerm2、Ghostty、WezTerm、kitty など）。それ以外では 256 色になります
 - 背景が明るい端末では `force_dark = true` を試してください
 - Windows では、`shift+enter` が端末から届かないことがあります

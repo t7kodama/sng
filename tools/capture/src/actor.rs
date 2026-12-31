@@ -3,24 +3,48 @@
 //!
 //! actor [any arguments]   with ACT=claude|codex, SEED=n, MOOD=busy|blocked|done|calm|crew
 //!
+//! Speaks English where `sng` would, and otherwise a mixture, as agents of Japanese users do.
 //! With KEYS=FILE it appends every key it receives to FILE, one line `SEED|key` each: what
 //! has reached whom can then be checked instead of guessed.
+use sng::config::Lang;
 use sng::gfx::rng::Rng;
+use sng::lang::{self, tr};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 const FILES: &[&str] = &["src/auth/session.rs", "src/api/routes.ts", "lib/cache.py", "web/components/Login.tsx", "db/migrations/0042_tokens.sql", "src/queue/worker.go", "tests/test_payments.py", "infra/main.tf"];
 const VERBS: &[&str] = &["Pondering", "Synthesizing", "Orchestrating", "Untangling", "Computing", "Distilling", "Weaving", "Reticulating"];
-const THOUGHTS: &[&str] = &[
-    "認証まわりの依存関係を洗い出しています。",
-    "The token refresh races with logout; I'll take the lock first.",
-    "テストが 3 件失敗しています。原因はタイムゾーンの扱いです。",
-    "Now I understand the flow. Splitting the handler in two.",
-    "型定義を先に直してから実装に入ります。",
-    "This query scans the whole table; an index on (user_id, created_at) fixes it.",
-    "既存の実装に合わせて、エラーは呼び出し側へ返します。",
+const THOUGHTS: &[(&str, &str)] = &[
+    ("Let me see what depends on the auth module.", "認証まわりの依存関係を洗い出しています。"),
+    ("The token refresh races with logout; I'll take the lock first.", "The token refresh races with logout; I'll take the lock first."),
+    ("Three tests fail. They assume a time zone.", "テストが 3 件失敗しています。原因はタイムゾーンの扱いです。"),
+    ("Now I understand the flow. Splitting the handler in two.", "Now I understand the flow. Splitting the handler in two."),
+    ("I'll fix the types first and then implement it.", "型定義を先に直してから実装に入ります。"),
+    ("This query scans the whole table; an index on (user_id, created_at) fixes it.", "This query scans the whole table; an index on (user_id, created_at) fixes it."),
+    ("Like the code around it, this returns errors to the caller.", "既存の実装に合わせて、エラーは呼び出し側へ返します。"),
+];
+const TOPICS: &[(&str, &str)] = &[
+    ("Fix session refresh", "Fix session refresh"),
+    ("Retry failed payments", "決済の再試行"),
+    ("Search ranking", "Search ranking"),
+    ("Clear type errors", "型エラーの解消"),
+    ("Flaky teardown", "Flaky teardown"),
+    ("Reword the emails", "通知メールの文面"),
+    ("Speed up CI", "Speed up CI"),
+    ("Tidy up permissions", "権限まわりの整理"),
+    ("Dark mode", "Dark mode"),
+    ("Thin out the logs", "ログの間引き"),
+];
+const REPORTS: &[(&str, &str)] = &[
+    ("Fixed the login, and all 42 tests pass. Shall I commit?", "ログイン処理を直し、テスト 42 件が通りました。コミットしてよいですか？"),
+    ("The cache expired too early. There are two ways to fix it. Which one?", "原因はキャッシュの期限切れでした。修正方針は 2 つあります。どちらにしますか？"),
+    ("The migration is written. Shall I try it on a copy of production?", "マイグレーションを書きました。本番に近いデータで試しますか？"),
+    ("The refactoring is done: 8 files, and nothing behaves differently.", "リファクタリングが終わりました。差分は 8 ファイル、挙動は変えていません。"),
+    ("The flaky test was a race in teardown. Fixed, and it passed 50 runs. Merge?", "The flaky test was a race in teardown. Fixed, and it passed 50 runs. Merge?"),
+    ("Updated the README. Do you want a changelog entry, too?", "README を更新しました。英語版も作りますか？"),
+    ("No type errors are left. Next are the 12 lint warnings.", "型エラーをすべて解消しました。次は lint の警告 12 件に進みます。"),
 ];
 const CODE: &[&str] = &[
     "    let token = session.refresh(&key).await?;",
@@ -49,6 +73,7 @@ fn main() {
     let _ = crossterm::terminal::enable_raw_mode();
     #[cfg(windows)]
     let _ = crossterm::ansi_support::supports_ansi(); // turns escape sequences on
+    lang::set(Lang::Auto);
     let seed = std::env::var("SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mut log = std::env::var_os("KEYS").and_then(|p| std::fs::OpenOptions::new().append(true).create(true).open(p).ok());
     let (tx, keys) = channel();
@@ -131,8 +156,8 @@ impl Actor {
 
     fn title(&self, busy: bool, i: usize) {
         let sign = if busy { ['⠂', '⠐', '⠈', '⠁'][i % 4] } else { '✳' };
-        const TOPICS: &[&str] = &["Fix session refresh", "決済の再試行", "Search ranking", "型エラーの解消", "Flaky teardown", "通知メールの文面", "Speed up CI", "権限まわりの整理", "Dark mode", "ログの間引き"];
-        let topic = TOPICS[self.seed % TOPICS.len()];
+        let (en, ja) = TOPICS[self.seed % TOPICS.len()];
+        let topic = tr(en, ja);
         print!("\x1b]0;{sign} {topic}{}\x07", if self.codex { " | web" } else { "" });
     }
 
@@ -213,8 +238,8 @@ impl Actor {
         let ms = 700 + self.rng.below(1600) as u64;
         match self.rng.below(6) {
             0 => {
-                let t = self.rng.pick(THOUGHTS);
-                self.say(&["", &format!("● {t}")]);
+                let (en, ja) = self.rng.pick(THOUGHTS);
+                self.say(&["", &format!("● {}", tr(en, ja))]);
                 self.busy(ms, vec![]);
             }
             1 => {
@@ -255,10 +280,27 @@ impl Actor {
     }
 
     fn ask(&mut self) {
-        let rule = format!("\x1b[90m{}\x1b[0m", "─".repeat(self.size.0));
         self.title(false, 0);
         let cmd = self.rng.pick(&["terraform apply -auto-approve", "git push origin main", "npm publish --access public", "rm -rf dist && npm run build", "psql -f migrate.sql", "docker compose up -d"]);
         hook(&format!(r#"{{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{{"command":"{cmd}"}}}}"#));
+        self.question(cmd);
+        loop {
+            match self.keys.recv_timeout(Duration::from_millis(200)) {
+                Ok(k) if !k.iter().any(|b| b"\r1y".contains(b)) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    let before = self.size;
+                    self.measure();
+                    if self.size != before {
+                        self.question(cmd);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn question(&mut self, cmd: &str) {
+        let rule = format!("\x1b[90m{}\x1b[0m", "─".repeat(self.size.0));
         let keep = self.lines.clone();
         let q = [
             "", &rule, " \x1b[1;38;5;111mBash command\x1b[0m", "", &format!("   {cmd}"), "   \x1b[90mNeeded for the next step\x1b[0m", "", " Do you want to proceed?",
@@ -276,25 +318,12 @@ impl Actor {
         print!("{out}");
         self.shown.clear();
         let _ = std::io::stdout().flush();
-        while let Ok(k) = self.keys.recv() {
-            if k.iter().any(|b| b"\r1y".contains(b)) {
-                break;
-            }
-        }
     }
 
     /// Ends the turn with a message and waits for the next instruction.
     fn report(&mut self) {
-        const SAID: &[&str] = &[
-            "ログイン処理を直し、テスト 42 件が通りました。コミットしてよいですか？",
-            "原因はキャッシュの期限切れでした。修正方針は 2 つあります。どちらにしますか？",
-            "マイグレーションを書きました。本番に近いデータで試しますか？",
-            "リファクタリングが終わりました。差分は 8 ファイル、挙動は変えていません。",
-            "The flaky test was a race in teardown. Fixed, and it passed 50 runs. Merge?",
-            "README を更新しました。英語版も作りますか？",
-            "型エラーをすべて解消しました。次は lint の警告 12 件に進みます。",
-        ];
-        let said = self.rng.pick(SAID);
+        let (en, ja) = self.rng.pick(REPORTS);
+        let said = tr(en, ja);
         self.say(&["", &format!("● {said}")]);
         hook(&format!(r#"{{"hook_event_name":"Stop","last_assistant_message":"{said}"}}"#));
         self.title(false, 0);
@@ -304,13 +333,13 @@ impl Actor {
                 break;
             }
         }
-        self.say(&["", "\x1b[48;5;237m❯ それでお願いします \x1b[0m"]);
+        self.say(&["", &format!("\x1b[48;5;237m❯ {} \x1b[0m", tr("Yes, please", "それでお願いします"))]);
         hook(r#"{"hook_event_name":"UserPromptSubmit"}"#);
     }
 
     fn idle(&mut self) {
         hook(r#"{"hook_event_name":"Stop"}"#);
-        self.say(&["", "● 完了しました。テストはすべて通っています。"]);
+        self.say(&["", tr("● Done. All tests pass.", "● 完了しました。テストはすべて通っています。")]);
         loop {
             self.title(false, 0);
             self.measure();
