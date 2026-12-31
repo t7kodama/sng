@@ -219,17 +219,18 @@ fn string(row: &Row) -> String {
 /// The last lines with something on them. Agents keep an input box at the bottom; the
 /// news is above it.
 fn latest<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
-    let text: Vec<String> = s.lines.iter().map(string).collect();
+    // This runs for every card in every frame, so make a string only of what may be a rule.
+    let lead = |r: &Row| r.iter().map(|c| c.ch).find(|c| *c != '\0' && !c.is_whitespace());
     let end = match kind {
         // Claude frames its input with two rules.
         Kind::Claude => {
-            let rules: Vec<usize> = (0..text.len()).filter(|&i| is_rule(&text[i])).collect();
+            let rules: Vec<usize> = (0..s.lines.len()).filter(|&i| lead(&s.lines[i]) == Some('─') && is_rule(&string(&s.lines[i]))).collect();
             match rules[..] {
-                [.., first, last] if last - first < 12 && text[last..].iter().filter(|l| !l.trim().is_empty()).count() < 8 => Some(first),
+                [.., first, last] if last - first < 12 && s.lines[last..].iter().filter(|r| lead(r).is_some()).count() < 8 => Some(first),
                 _ => None,
             }
         }
-        Kind::Codex => text.iter().rposition(|l| l.starts_with('›')),
+        Kind::Codex => s.lines.iter().rposition(|r| r.first().is_some_and(|c| c.ch == '›')),
         Kind::Other => None,
     };
     let mut v: Vec<&Row> = s.lines[..end.unwrap_or(s.lines.len())].iter().rev().filter(|r| !is_blank(r)).take(n).collect();
