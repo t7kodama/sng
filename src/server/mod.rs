@@ -339,6 +339,7 @@ fn handle(shared: &Arc<Shared>, client: u64, msg: ClientMsg) -> Result<Option<Se
             }
             slot.pane.emulator().scroll_to_bottom();
             slot.pane.write(&data);
+            return Ok(None); // changes nothing in `State`
         }
         ClientMsg::Prompt { panes, text } => {
             let tx = core.client(client).map(|c| c.tx.clone());
@@ -876,9 +877,14 @@ impl Core {
                 }
                 slot.view = Some(view);
                 if emu.title() != slot.info.title {
-                    slot.info.title = emu.title().to_string();
-                    slot.info.topic = detect::topic(&slot.info.kind, emu.title(), &slot.info.cwd);
-                    self.version += 1;
+                    // Agents turn a spinner in their title. Clients only read a status and the
+                    // topic from it, so the next picture of the spinner is no news to them.
+                    let status = |title: &str| detect::detect(&slot.info.kind, title, &[]);
+                    let topic = detect::topic(&slot.info.kind, emu.title(), &slot.info.cwd);
+                    if status(emu.title()) != status(&slot.info.title) || topic != slot.info.topic {
+                        self.version += 1;
+                    }
+                    (slot.info.title, slot.info.topic) = (emu.title().to_string(), topic);
                 }
             }
             if beat && slot.info.exit_code.is_none() && slot.info.kind != Kind::Other {
