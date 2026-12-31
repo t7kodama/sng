@@ -244,13 +244,14 @@ fn an_agent_started_inside_a_shell_is_recognized() {
 #[test]
 fn the_next_agent_in_a_shell_is_read_in_its_own_way() {
     let s = Server::start();
-    script(s.path(), "claude", "echo hello; sleep 1");
+    script(s.path(), "claude", "echo hello; read x");
     // Only Codex asks like this, and nothing on the screen changes after that.
     script(s.path(), "codex", "echo 'Allow command?'; sleep 60");
     let mut c = s.client();
     let p = c.spawn(&["sh"]);
     c.type_in(p, &format!("{0}/claude; {0}/codex\r", s.path().display()));
     c.until("claude", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Claude));
+    c.type_in(p, "\r");
     c.until("codex and its question", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Codex && p.status == Status::Blocked));
 }
 
