@@ -23,8 +23,9 @@ use anyhow::{bail, Result};
 use crossterm::event::{self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -86,7 +87,8 @@ struct Late {
 
 struct App {
     conn: Conn,
-    machine: super::machine::Machine,
+    /// Load of the machine, as the bits of an `f32`.
+    load: Arc<AtomicU32>,
     config: Config,
     prefix: (KeyCode, KeyModifiers),
     next: (KeyCode, KeyModifiers),
@@ -176,7 +178,7 @@ pub fn run(config: Config) -> Result<()> {
     let size = crossterm::terminal::size()?;
     let mut app = App {
         top: Top::new(config.fx),
-        machine: super::machine::Machine::default(),
+        load: super::machine::watch(),
         conn,
         config,
         prefix,
@@ -435,7 +437,7 @@ impl App {
             }
             if self.term.is_none() || self.transition.is_some() {
                 let before = self.top.paused();
-                self.top.cpu = self.machine.load(now);
+                self.top.cpu = f32::from_bits(self.load.load(Ordering::Relaxed));
                 self.top.update(dt.min(0.25), &self.world, self.size);
                 self.dirty |= self.top.paused() != before;
             }

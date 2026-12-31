@@ -1,5 +1,7 @@
 //! How busy this machine is.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::System;
 
@@ -26,6 +28,21 @@ impl Machine {
     }
 }
 
+/// Keeps the load up to date on a thread of its own, as the bits of an `f32`: the first
+/// reading takes half a second on Windows, and the first frame should not wait for it.
+pub fn watch() -> Arc<AtomicU32> {
+    let load = Arc::new(AtomicU32::new(0));
+    let out = load.clone();
+    std::thread::spawn(move || {
+        let mut machine = Machine::default();
+        loop {
+            out.store(machine.load(Instant::now()).to_bits(), Ordering::Relaxed);
+            std::thread::sleep(EVERY);
+        }
+    });
+    load
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,8 +52,9 @@ mod tests {
         let mut m = Machine::default();
         let start = Instant::now();
         assert_eq!(m.load(start), 0.0);
+        let work = Instant::now(); // the first reading alone can take half a second
         let threads: Vec<_> = (0..std::thread::available_parallelism().map_or(2, |n| n.get()))
-            .map(|_| std::thread::spawn(move || while start.elapsed() < Duration::from_millis(700) {}))
+            .map(|_| std::thread::spawn(move || while work.elapsed() < Duration::from_millis(700) {}))
             .collect();
         threads.into_iter().for_each(|t| t.join().unwrap());
         assert_eq!(m.load(start + Duration::from_secs(1)), 0.0, "not before its time");
