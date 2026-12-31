@@ -5,17 +5,15 @@
 Run many AI coding agents at once, and watch and control all of them from one terminal.
 On the top screen, everything your agents write falls into a black hole. Click a card, and you are in that agent's real terminal.
 
-I made it for my own work and share it as it is.
-
 ![The top screen with 20 agents](docs/media/top.png)
 
-- **Made for 20 sessions at a time** — press `space` for FLOW: the terminals that wait for you open one after another, and each answer takes you to the next
-- **Close it, and the agents go on** — they live in a background server. Run `sng` to get back to them
-- **Survives a reboot** — after a restart or a crash, `sng` brings everyone back with their conversations
-- **Nobody waits unnoticed** — an agent that needs a permission or an answer pulses red, sends a notification, and shows its question on its card
-- **Plain terminals inside** — the effects stay on the top screen. You get splits, scrollback, copying, the mouse and input methods
-- **Real data, not decoration** — the letters that fall are what the agents really wrote; brightness and speed follow the amount of output
-- **One program** — written in Rust, about 3 MB. Linux, macOS and Windows
+- It is made for 20 sessions at a time. Press `space` to start FLOW: the terminals that wait for you open one after another, and each answer takes you to the next
+- The agents live in a background server and go on when you close the screen. Run `sng` to get back to them
+- After a reboot or a crash, `sng` brings all agents back with their conversations
+- No agent waits unnoticed. One that needs a permission or an answer pulses red, sends a notification, and shows its question on its card
+- Inside, they are plain terminals; the effects stay on the top screen. You get splits, scrollback, copying, the mouse and input methods
+- The falling letters are not decoration but what the agents really wrote. Their brightness and speed follow the amount of output
+- It is a single program of about 3 MB, written in Rust, for Linux, macOS and Windows
 
 *The pictures show simulated agents.*
 
@@ -30,7 +28,7 @@ sng
 
 Press `n` on the top screen, and choose an agent and a folder.
 
-You can also start agents from outside:
+You can also start agents from the command line:
 
 ```sh
 sng new -- claude                        # in the current folder
@@ -41,7 +39,7 @@ sng stop                                 # ends all agents and the server; the n
 sng stop --forget                        # ends them for good
 ```
 
-After an update of `sng` you may have to run `sng stop` once. It tells you when it starts. Running agents end with it and are resumed the next time you open `sng`.
+After an update of `sng` you may have to run `sng stop` once. Running agents end with it and are resumed the next time you open `sng`. If it is necessary, sng tells you when it starts.
 
 ## Language
 
@@ -61,7 +59,7 @@ The lower part of the top screen lists the agents that wait for you, the most ur
 
 ![FLOW](docs/media/flow.png)
 
-1. The **real terminal** of the most urgent agent opens. Choose in its dialogs and use its `/` commands as always
+1. The real terminal of the most urgent agent opens. Choose in its dialogs and use its `/` commands as always
 2. Once you have answered and it is back at work, the next one opens
 3. If nobody else is waiting, FLOW stays for about 4 seconds and returns to the top screen. It opens the next agent as soon as one needs you
 
@@ -131,12 +129,12 @@ Drag to select; releasing the button copies. A double click selects a word, a tr
 
 After `sng stop`, a reboot or a crash, `sng` puts everything back in place.
 
-- **What comes back:** tabs, splits, folders, names, the agents' conversations, and the options they were started with, such as `--model` or the permission mode. Shells open anew in the same folder
-- **Agents that were interrupted** join the waiting list with the reason, for example "stopped in the middle of its work". Go through them with FLOW and tell them to continue
+- What comes back: tabs, splits, folders, names, the agents' conversations, and the options they were started with, such as `--model` or the permission mode. Shells open anew in the same folder
+- Agents that were interrupted join the waiting list with the reason, for example "stopped in the middle of its work". Go through them with FLOW and tell them to continue
 - A prompt on the command line is not repeated, so no work is done twice. Commands that ran in a shell are not run again either
 - What you ended yourself (`x`, `sng kill`) stays ended. If an agent ends on its own, it is kept on record for about 20 seconds, because the machine may be shutting down
 - Claude Code's conversations are known from hooks, Codex's from its own records in `~/.codex/sessions`, which sng only reads. If several agents share a folder and cannot be told apart, sng does not guess: it opens the agent's list of conversations
-- If a folder is missing, or the conversation is open somewhere else, the agent is not started. sng says so and tries again, three times in all
+- If a folder is missing, or the conversation is open somewhere else, the agent is not started, and sng says so. It stays on record and is tried again the next time, until it has failed three times
 - The record is a file only you can read (`session.json`). It contains neither environment variables nor commands you ran in a shell
 
 If you do not want this, set `restore = false`.
@@ -148,7 +146,7 @@ sng import herdr --dry-run    # only shows what would move, and how
 sng import herdr              # shows it, asks, and moves
 ```
 
-This recreates your tabs, splits, folders and names from [herdr](https://github.com/herdrdev/herdr), and the agents **go on with their conversations**. It uses the agents' own means for that, such as `claude --resume`.
+This recreates your tabs, splits, folders and names from [herdr](https://github.com/herdrdev/herdr), and the agents go on with their conversations. It uses the agents' own means for that, such as `claude --resume`.
 
 - **Run it while herdr is running, in a terminal outside of herdr.** Without herdr's integrations, agents can be recognized only while they run
 - The same conversation must not go on in two places, so sng stops herdr after you have confirmed. Agents at work are interrupted; it is better to wait for them
@@ -179,11 +177,11 @@ For Claude Code and Codex, sng reads the state from the terminal title and the b
 
 Claude Code sessions started by `sng` get hooks for that session through `--settings`, so that sng knows about tools and subagents. **Your own Claude settings are not changed.** To do without, set `claude_hooks = false`.
 
-The word "SINGULARITY" on the screen is part of the show, and so is the "SINGULARITY INDEX": a gauge made from the number of agents at work and their output. It does not measure intelligence. The program is called `sng` and has nothing to do with products named Singularity.
+The "SINGULARITY INDEX" is computed from the number of agents at work and their output. It does not measure intelligence.
 
 ## Good to know
 
-- **How well it is tested:** on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
+- How well it is tested: on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
 - Debian and Ubuntu have a package `sng`, a tool for PNG images, whose command has the same name
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
@@ -199,7 +197,7 @@ sng (screen) ──socket── sng server (background) ──PTY── claude /
 
 The server owns the PTYs and the terminal emulators (alacritty_terminal), and sends the screen only the lines that have changed. A slow screen skips ahead to the latest state. sng itself talks to nobody outside this machine: on Linux and macOS through a socket in a folder only you can read, on Windows through a loopback connection protected by a token that is new at every start.
 
-The paths of light around the black hole (geodesics of Schwarzschild spacetime) are computed once for each size of the screen. After that, a frame only looks up the pattern of the disk.
+The paths of light around the black hole are computed once for each size of the screen. After that, a frame only looks up the pattern of the disk.
 
 ## Development
 
@@ -210,13 +208,7 @@ cargo build --release --workspace
 LANG=en_US.UTF-8 tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # films simulated agents; needs ffmpeg
 ```
 
-Every push is tested on Linux. The tests on macOS and Windows, and the programs for all three systems, are started by hand: Actions → ci → Run workflow, or `gh workflow run ci`.
-
-The design notes in [`docs/superpowers/specs`](docs/superpowers/specs) are in Japanese.
-
-## Thanks
-
-The set of features, and the clues that tell what Claude Code and Codex are doing, were learned from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
+The design notes in [`docs/superpowers/specs`](docs/superpowers/specs) and the steps for a test on a real Windows machine in [`docs/windows-test.md`](docs/windows-test.md) are in Japanese.
 
 ## License
 

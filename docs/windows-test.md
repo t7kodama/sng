@@ -48,7 +48,7 @@ cargo test --lib
 Remove-Item Env:SNG_ACTOR
 ```
 
-3 回とも 6 件成功し、`skipped` と出ないこと。
+3 回とも 7 件成功し、`skipped` と出ないこと。
 
 ## 3. 模擬エージェント 20 体と常駐
 

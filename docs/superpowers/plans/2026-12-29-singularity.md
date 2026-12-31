@@ -1,6 +1,6 @@
 # SINGULARITY (`sng`) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: superpowers:executing-plans（ユーザー就寝中のため、同一セッションでの直接実装を選択）。
+> **For agentic workers:** REQUIRED SUB-SKILL: superpowers:executing-plans。
 
 **Goal:** 複数の AI エージェントを常駐サーバーで動かし、サイバーなトップ画面から 1 クリックで各ターミナルに入れる単一バイナリ `sng` を作る。
 
