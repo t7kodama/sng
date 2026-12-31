@@ -115,6 +115,7 @@ struct Live {
     agent: Option<String>,
     agent_status: Option<String>,
     agent_session: Option<Session>,
+    name: Option<String>,
 }
 
 fn parse_live(text: &str) -> Result<Vec<Live>> {
@@ -127,6 +128,125 @@ fn parse_live(text: &str) -> Result<Vec<Live>> {
         agents: Vec<Live>,
     }
     Ok(serde_json::from_str::<Answer>(text).context("unexpected answer from `herdr agent list`")?.result.agents)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+struct Area {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+}
+
+/// A split as herdr describes it to others: the area it divides, and how.
+#[derive(Clone, Debug, Deserialize)]
+struct Cut {
+    direction: String,
+    ratio: f32,
+    rect: Area,
+}
+
+/// Reads `herdr api snapshot`. The file is written now and then; this is how things are.
+fn parse_snapshot(text: &str) -> Result<(Saved, Vec<Live>)> {
+    #[derive(Deserialize)]
+    struct Answer {
+        result: Inner,
+    }
+    #[derive(Deserialize)]
+    struct Inner {
+        snapshot: Snapshot,
+    }
+    #[derive(Deserialize)]
+    struct Snapshot {
+        workspaces: Vec<Space>,
+        tabs: Vec<Sheet>,
+        layouts: Vec<Arrangement>,
+        panes: Vec<Place>,
+        agents: Vec<Live>,
+    }
+    #[derive(Deserialize)]
+    struct Space {
+        workspace_id: String,
+        label: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Sheet {
+        tab_id: String,
+        number: usize,
+        label: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Arrangement {
+        tab_id: String,
+        workspace_id: String,
+        area: Area,
+        zoomed: bool,
+        focused_pane_id: Option<String>,
+        panes: Vec<Spot>,
+        splits: Vec<Cut>,
+    }
+    #[derive(Deserialize)]
+    struct Spot {
+        pane_id: String,
+        rect: Area,
+    }
+    #[derive(Deserialize)]
+    struct Place {
+        pane_id: String,
+        cwd: PathBuf,
+        label: Option<String>,
+    }
+    let s = serde_json::from_str::<Answer>(text).context("unexpected answer from `herdr api snapshot`")?.result.snapshot;
+    let number = |public: &str| public.rsplit(":p").next().and_then(|n| n.parse::<u32>().ok());
+    let mut workspaces = Vec::new();
+    for w in s.workspaces {
+        let mut tabs = Vec::new();
+        for l in s.layouts.iter().filter(|l| l.workspace_id == w.workspace_id) {
+            let spots: Vec<(u32, Area)> = l.panes.iter().filter_map(|p| Some((number(&p.pane_id)?, p.rect))).collect();
+            let Some(layout) = rebuild(l.area, &spots, &l.splits) else { continue };
+            let mut panes = HashMap::new();
+            for p in s.panes.iter().filter(|p| l.panes.iter().any(|x| x.pane_id == p.pane_id)) {
+                let agent_name = s.agents.iter().find(|a| a.pane_id == p.pane_id).and_then(|a| a.name.clone());
+                let pane = Pane { cwd: p.cwd.clone(), label: p.label.clone(), agent_name, managed_agent_kind: None, agent_session: None, agent_resume: None };
+                panes.extend(number(&p.pane_id).map(|n| (n, pane)));
+            }
+            let sheet = s.tabs.iter().find(|t| t.tab_id == l.tab_id);
+            // Unnamed tabs go by their number.
+            let custom_name = sheet.and_then(|t| t.label.clone().filter(|x| *x != t.number.to_string()));
+            tabs.push(Tab { custom_name, layout, panes, zoomed: l.zoomed, focused: l.focused_pane_id.as_deref().and_then(number) });
+        }
+        // And unnamed workspaces by the folder of their first pane.
+        let folder = tabs.first().and_then(|t: &Tab| t.panes.get(leaves(&t.layout).first()?)).and_then(|p| p.cwd.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let custom_name = w.label.filter(|l| Some(l) != folder.as_ref());
+        workspaces.push(Workspace { id: Some(w.workspace_id), custom_name, public_pane_numbers: HashMap::new(), tabs });
+    }
+    Ok((Saved { version: VERSION, workspaces }, s.agents))
+}
+
+/// The tree behind a set of rectangles.
+fn rebuild(area: Area, panes: &[(u32, Area)], cuts: &[Cut]) -> Option<Layout> {
+    let (first, rest) = panes.split_first()?;
+    if rest.is_empty() {
+        return Some(Layout::Pane(first.0));
+    }
+    let cut = cuts.iter().find(|c| c.rect == area);
+    let down = cut.is_some_and(|c| c.direction == "down");
+    let ratio = cut.map_or(0.5, |c| c.ratio);
+    let direction = if down { Direction::Vertical } else { Direction::Horizontal };
+    let (from, size) = if down { (area.y, area.height) } else { (area.x, area.width) };
+    let span = |r: &Area| if down { (r.y, r.y + r.height) } else { (r.x, r.x + r.width) };
+    let clean = |at: &u16| panes.iter().all(|p| span(&p.1).1 <= *at || span(&p.1).0 >= *at);
+    let ideal = from as f32 + size as f32 * ratio;
+    let edges = panes.iter().map(|p| span(&p.1).0).filter(|at| *at > from).filter(clean);
+    let at = cut.and(edges.min_by(|a, b| (*a as f32 - ideal).abs().total_cmp(&(*b as f32 - ideal).abs())));
+    let Some(at) = at else {
+        // It does not add up: keep everyone, one after the other.
+        return Some(Layout::Split { direction, ratio, first: Box::new(Layout::Pane(first.0)), second: Box::new(rebuild(area, rest, &[])?) });
+    };
+    let (a, b): (Vec<_>, Vec<_>) = panes.iter().partition(|p| span(&p.1).1 <= at);
+    let part = |from: u16, to: u16| if down { Area { y: from, height: to - from, ..area } } else { Area { x: from, width: to - from, ..area } };
+    let (first, second) = (rebuild(part(from, at), &a, cuts)?, rebuild(part(at, from + size), &b, cuts)?);
+    Some(Layout::Split { direction, ratio, first: Box::new(first), second: Box::new(second) })
 }
 
 // ---------------------------------------------------------------- what to do about it
@@ -334,7 +454,8 @@ fn session_file(session: Option<&str>) -> PathBuf {
     session.map_or(dir.clone(), |s| dir.join("sessions").join(s)).join("session.json")
 }
 
-/// Whether herdr has left something that could be moved.
+/// Whether herdr has left something that could be moved. A herdr that has just been
+/// started may not have written its file yet; then there is no hint, but moving works.
 pub fn has_sessions() -> bool {
     std::fs::read_to_string(session_file(None)).ok().and_then(|t| parse(&t).ok()).is_some_and(|s| !s.workspaces.is_empty())
 }
@@ -373,6 +494,10 @@ impl Herdr {
             // Not on the PATH: then any herdr at all is one too many.
             None => !processes(|name, _| name == "herdr").is_empty(),
         }
+    }
+
+    fn snapshot(&self) -> Result<(Saved, Vec<Live>)> {
+        parse_snapshot(&self.ask(&["api", "snapshot"])?)
     }
 
     fn agents(&self) -> Result<Vec<Live>> {
@@ -449,17 +574,19 @@ fn run(o: &Options) -> Result<()> {
         let text = std::fs::read_to_string(&file).with_context(|| tr("no herdr session at {}", "herdr のセッションがありません: {}").replace("{}", &file.display().to_string()))?;
         parse(&text)
     };
-    let saved = read()?;
     let running = herdr.is_running();
     let mut notes = Vec::new();
-    let live = match running.then(|| herdr.agents()) {
-        Some(Ok(l)) => l,
-        Some(Err(e)) => {
-            // An older herdr: its file has to do.
-            println!("  ! {} ({e:#})", tr("herdr does not say which agents are running; some may show up as plain shells", "動作中のエージェントを herdr に確認できません。シェルとして扱われるものがあるかもしれません"));
-            Vec::new()
-        }
-        None => Vec::new(),
+    let (saved, live) = match running.then(|| herdr.snapshot()) {
+        Some(Ok(now)) => now,
+        // An older herdr: its file has to do, and what it says about its agents.
+        Some(Err(_)) => (
+            read()?,
+            herdr.agents().unwrap_or_else(|e| {
+                println!("  ! {} ({e:#})", tr("herdr does not say which agents are running; some may show up as plain shells", "動作中のエージェントを herdr に確認できません。シェルとして扱われるものがあるかもしれません"));
+                Vec::new()
+            }),
+        ),
+        None => (read()?, Vec::new()),
     };
     let here = present();
     let mut tabs = select(plan(&saved, &live), o, &here, &mut notes);
@@ -677,7 +804,7 @@ mod tests {
     const SAVED: &str = include_str!("../tests/data/herdr-session.json");
 
     fn live(rows: &[(&str, &str, &str)]) -> Vec<Live> {
-        rows.iter().map(|(p, a, s)| Live { pane_id: p.to_string(), agent: Some(a.to_string()), agent_status: Some(s.to_string()), agent_session: None }).collect()
+        rows.iter().map(|(p, a, s)| Live { pane_id: p.to_string(), agent: Some(a.to_string()), agent_status: Some(s.to_string()), agent_session: None, name: None }).collect()
     }
 
     fn all(tabs: &[PlannedTab]) -> Vec<&Move> {
@@ -713,6 +840,39 @@ mod tests {
         let text = r#"{"id":"cli:agent:list","result":{"agents":[{"agent":"claude","agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"abc"},"agent_status":"idle","cwd":"/x","focused":true,"pane_id":"w1:p2","revision":1}],"type":"agent_list"}}"#;
         let tabs = plan(&saved, &parse_live(text).unwrap());
         assert_eq!(all(&tabs)[1].argv, ["claude", "--resume", "abc"]);
+    }
+
+    #[test]
+    fn a_running_herdr_describes_itself() {
+        // `herdr api snapshot` of 0.9.5, with a split inside a split and a zoomed pane.
+        let (saved, live) = parse_snapshot(include_str!("../tests/data/herdr-snapshot.json")).unwrap();
+        let tabs = plan(&saved, &live);
+        assert_eq!(tabs.len(), 4);
+        let Plan::Split { dir: Dir::Right, a, b, .. } = &tabs[0].root else { panic!("{:?}", tabs[0]) };
+        let Plan::Split { dir: Dir::Down, a: b1, b: b2, .. } = &**b else { panic!("{b:?}") };
+        let of = |p: &Plan| p.moves()[0].clone();
+        assert_eq!((of(a).name.as_deref(), of(a).public.as_str()), (Some("決済API"), "w1:p1"));
+        assert_eq!(of(a).argv, ["claude", "--resume", "86caecbe-2500-4cbe-9be8-31abf5af538f"]);
+        assert_eq!((of(b1).name.as_deref(), of(b1).public.as_str(), of(b2).public.as_str()), (Some("補助"), "w1:p2", "w1:p4"));
+        assert!(tabs[0].zoomed && tabs[0].focus == Some(of(a).id));
+        assert_eq!(tabs[1].root.moves()[0].name.as_deref(), Some("決済API/ログ"));
+        assert_eq!(tabs[2].root.moves()[0].name, None, "a label herdr made up from the folder is no name");
+        let last = tabs[3].root.moves();
+        assert_eq!((last[0].name.as_deref(), last[1].name.as_deref()), (Some("auth fix"), Some("worker")));
+        assert!(parse_snapshot("{}").is_err());
+    }
+
+    #[test]
+    fn a_layout_is_rebuilt_from_its_rectangles() {
+        let r = |x, y, width, height| Area { x, y, width, height };
+        // Three columns, made by splitting the left half again; the ratio is not exact.
+        let panes = [(1, r(0, 0, 25, 40)), (2, r(25, 0, 25, 40)), (3, r(50, 0, 50, 40))];
+        let splits = [Cut { direction: "right".into(), ratio: 0.51, rect: r(0, 0, 100, 40) }, Cut { direction: "right".into(), ratio: 0.5, rect: r(0, 0, 50, 40) }];
+        let Layout::Split { first, second, ratio, .. } = rebuild(r(0, 0, 100, 40), &panes, &splits).unwrap() else { panic!() };
+        assert_eq!((leaves(&first), leaves(&second), ratio), (vec![1, 2], vec![3], 0.51));
+        // Whatever comes, nobody gets lost.
+        assert_eq!(leaves(&rebuild(r(0, 0, 100, 40), &panes, &[]).unwrap()), [1, 2, 3]);
+        assert!(rebuild(r(0, 0, 9, 9), &[], &[]).is_none());
     }
 
     fn one_folder(panes: &str) -> Saved {

@@ -14,7 +14,9 @@ struct Home {
 }
 
 impl Home {
-    fn new(running: bool) -> Home {
+    /// `herdr`: 0 stopped, 1 running, 2 running, but its file is written only at the end
+    fn new(herdr: u8) -> Home {
+        let running = herdr > 0;
         let s = Server::with(&[], "claude_hooks = false\nshell = [\"cat\"]\n");
         let h = s.path().to_path_buf();
         let bin = h.join("bin");
@@ -24,7 +26,9 @@ impl Home {
             std::fs::create_dir_all(h.join(d)).unwrap();
         }
         let saved = include_str!("data/herdr-session.json").replace('@', &h.to_string_lossy());
-        std::fs::write(h.join("cfg/herdr/session.json"), saved.replacen("0.5", "0.3", 1)).unwrap();
+        let file = if herdr == 2 { "final.json" } else { "cfg/herdr/session.json" };
+        std::fs::write(h.join(file), saved.replacen("0.5", "0.3", 1)).unwrap();
+        std::fs::write(h.join("snapshot"), include_str!("data/herdr-snapshot.json").replace('@', &h.to_string_lossy())).unwrap();
         if running {
             std::fs::write(h.join("running"), "").unwrap();
         }
@@ -36,7 +40,8 @@ case "$*" in
   "session list --json") [ -e "$H/running" ] && r=true || r=false; echo '{"sessions":[{"default":true,"name":"default","running":'$r'}]}';;
   "agent list") echo '{"result":{"agents":[{"pane_id":"w2:p1","agent":"codex","agent_status":"working"},{"pane_id":"w1:p1","agent":"claude","agent_status":"idle"}]}}';;
   "pane process-info"*) echo '{"result":{"process_info":{"foreground_processes":[]}}}';;
-  "server stop") rm "$H/running";;
+  "api snapshot") [ -e "$H/final.json" ] && cat "$H/snapshot" || exit 2;;
+  "server stop") rm "$H/running"; [ -e "$H/final.json" ] && mv "$H/final.json" "$H/cfg/herdr/session.json";;
 esac"#,
         );
         for agent in ["claude", "codex"] {
@@ -63,7 +68,7 @@ fn text(o: &Output) -> String {
 
 #[test]
 fn everything_moves_with_its_conversation() {
-    let h = Home::new(true);
+    let h = Home::new(1);
     let before = std::fs::read(h.s.path().join("cfg/herdr/session.json")).unwrap();
     let out = h.import(&["--yes"]);
     assert!(out.status.success() && text(&out).contains("moved 6"), "{}", text(&out));
@@ -99,8 +104,21 @@ fn everything_moves_with_its_conversation() {
 }
 
 #[test]
+fn a_herdr_that_has_not_saved_yet_can_move_too() {
+    let h = Home::new(2);
+    let out = h.import(&["--dry-run"]);
+    assert!(out.status.success() && text(&out).contains("7 terminals in 4 tabs"), "{}", text(&out));
+    let out = h.import(&["--yes"]);
+    assert!(out.status.success() && text(&out).contains("moved 6"), "what it saved in the end counts: {}", text(&out));
+    let mut c = h.s.client();
+    c.until("six panes", |c| c.state.panes.len() == 6);
+    let Node::Split { ratio, .. } = &c.state.tabs[0].root else { panic!("{:?}", c.state.tabs[0]) };
+    assert!((ratio - 0.3).abs() < 0.001);
+}
+
+#[test]
 fn looking_changes_nothing() {
-    let h = Home::new(true);
+    let h = Home::new(1);
     for args in [&["--dry-run"][..], &[][..]] {
         let out = h.import(args);
         assert_eq!(out.status.success(), args.len() == 1, "without a terminal it needs --yes: {}", text(&out));
@@ -112,7 +130,7 @@ fn looking_changes_nothing() {
 
 #[test]
 fn it_does_not_saw_off_the_branch_it_sits_on() {
-    let h = Home::new(true);
+    let h = Home::new(1);
     let path = format!("{}:{}", h.bin.display(), std::env::var("PATH").unwrap());
     let mut c = h.s.command(&["import", "herdr", "--yes"]);
     let out = c.env("PATH", path).env("H", h.s.path()).env("XDG_CONFIG_HOME", h.s.path().join("cfg")).env("HERDR_ENV", "1").output().unwrap();
@@ -122,7 +140,7 @@ fn it_does_not_saw_off_the_branch_it_sits_on() {
 
 #[test]
 fn what_is_gone_is_left_out_and_named() {
-    let h = Home::new(false);
+    let h = Home::new(0);
     std::fs::remove_dir(h.s.path().join("w1")).unwrap();
     std::fs::remove_file(h.bin.join("codex")).unwrap();
     let out = h.import(&["--yes", "--agents-only"]);
@@ -135,7 +153,7 @@ fn what_is_gone_is_left_out_and_named() {
 
 #[test]
 fn without_herdr_it_says_so() {
-    let h = Home::new(false);
+    let h = Home::new(0);
     std::fs::remove_file(h.s.path().join("cfg/herdr/session.json")).unwrap();
     let out = h.import(&["--yes"]);
     assert!(!out.status.success() && text(&out).contains("no herdr session"), "{}", text(&out));
