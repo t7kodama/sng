@@ -384,6 +384,20 @@ fn darken(b: &mut Buffer) {
     }
 }
 
+/// Windows rounds a wait up to its clock tick of 15.6 ms: 30 frames a second become 21. So
+/// ask for a finer clock, but only while something is due soon, because it costs power.
+fn receive<T>(rx: &Receiver<T>, timeout: Duration) -> Result<T, RecvTimeoutError> {
+    #[cfg(windows)]
+    if !timeout.is_zero() && timeout < Duration::from_millis(40) {
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+        unsafe { timeBeginPeriod(1) };
+        let m = rx.recv_timeout(timeout);
+        unsafe { timeEndPeriod(1) };
+        return m;
+    }
+    rx.recv_timeout(timeout)
+}
+
 impl App {
     fn run(&mut self, rx: Receiver<Msg>, frames: SyncSender<Vec<u8>>) -> Result<()> {
         let mut painter = Painter::new(depth(&self.config));
@@ -399,7 +413,7 @@ impl App {
             let timeout = if self.flow.on() || self.digits.is_some() { timeout.min(Duration::from_millis(40)) } else { timeout };
             // While a frame is being written there is nothing to hurry for but messages.
             let timeout = if writing { timeout.max(Duration::from_millis(5)) } else { timeout };
-            match rx.recv_timeout(timeout) {
+            match receive(&rx, timeout) {
                 Ok(m) => {
                     let mut next = Some(m);
                     while let Some(m) = next {
@@ -1425,6 +1439,21 @@ mod tests {
             c => KeyCode::Char(c),
         };
         s.chars().map(|c| Input::Key(KeyEvent::new(code(c), KeyModifiers::NONE))).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_wait_is_short() {
+        let (_tx, rx) = channel::<()>();
+        let mut waits: Vec<Duration> = (0..21)
+            .map(|_| {
+                let start = Instant::now();
+                assert!(receive(&rx, Duration::from_millis(8)).is_err());
+                start.elapsed()
+            })
+            .collect();
+        waits.sort();
+        assert!(waits[10] < Duration::from_millis(12), "{waits:?}");
     }
 
     #[test]
