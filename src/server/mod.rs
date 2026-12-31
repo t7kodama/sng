@@ -124,8 +124,26 @@ struct Client {
     screens: HashMap<PaneId, u64>,
 }
 
+/// Every agent takes three open files. macOS allows a program 256 of them unless it asks
+/// for more, which would be the end after 79 agents.
+#[cfg(unix)]
+fn allow_many_files() {
+    // As much as macOS grants anyone, whatever it says about its limits.
+    const ENOUGH: libc::rlim_t = 10_240;
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < ENOUGH {
+            l.rlim_cur = ENOUGH.min(l.rlim_max);
+            // If that is refused, we go on with what we have.
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
 /// Runs the server in this process until it is told to stop.
 pub fn run(dir: PathBuf, config_file: PathBuf) -> Result<()> {
+    #[cfg(unix)]
+    allow_many_files();
     transport::create_private_dir(&dir)?;
     let start = Instant::now();
     let lock = loop {

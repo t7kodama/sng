@@ -190,6 +190,8 @@ cargo build --release --workspace
 tools/stage.sh demo 7 --size 200x50 --video target/film/demo.mp4 -- wait:8   # 模擬エージェントで撮影（要 ffmpeg）
 ```
 
+push のたびに Linux で試験します。macOS と Windows の試験と、3 OS 分の実行ファイルの作成は手動です（GitHub の Actions → ci → Run workflow、または `gh workflow run ci`）。
+
 設計は [`docs/superpowers/specs`](docs/superpowers/specs)、Windows 実機での確認手順は [`docs/windows-test.md`](docs/windows-test.md) にあります。
 
 ## 謝辞

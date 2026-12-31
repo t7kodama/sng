@@ -551,6 +551,27 @@ fn a_peek_is_as_smooth_as_a_look() {
 }
 
 #[test]
+fn a_low_limit_of_open_files_does_not_limit_the_agents() {
+    // macOS allows a program 256 of them unless it asks for more; each agent takes three.
+    let mut s = Server::with(&[], "");
+    let _ = s.cli(&["stop"]);
+    s.child.take().unwrap().wait().unwrap();
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("ulimit -Sn 64; exec {BIN} server")]).env("SNG_DIR", s.path()).env("SNG_CONFIG", s.path().join("config.toml")).env_remove("SNG_PANE");
+    s.child = Some(c.spawn().unwrap());
+    let start = Instant::now();
+    while sng::transport::connect(s.path()).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut c = s.client();
+    for _ in 0..40 {
+        c.spawn(&["sleep", "60"]); // panics if one cannot be started
+    }
+    c.until("all of them", |c| c.state.panes.len() == 40);
+}
+
+#[test]
 fn hooks_can_be_turned_off() {
     let s = Server::with(&[], "claude_hooks = false");
     let agent = script(s.path(), "claude", "echo args [$*]; sleep 60");

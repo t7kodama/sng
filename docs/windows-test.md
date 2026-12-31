@@ -28,10 +28,10 @@ Get-Process sng -ErrorAction SilentlyContinue | Format-Table Id, StartTime, Path
 1. `cargo` がある（Rust 1.89 以降）: `cd "$W\sng"; cargo build --release --workspace`
 2. `gh` がログイン済み: 最新の成功した CI から取る
    ```powershell
-   $run = gh run list -R t7kodama/sng --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+   $run = gh run list -R t7kodama/sng --branch main --event workflow_dispatch --status success --limit 1 --json databaseId --jq '.[0].databaseId'
    gh run download $run -R t7kodama/sng -n sng-Windows-X64 -D "$W\bin"      # sng.exe と actor.exe
    ```
-3. どちらも無い: 利用者に、GitHub の Actions の最新の成功した実行から `sng-Windows-X64` を落として `$W\bin` に展開してもらう
+3. どちらも無い: 利用者に、GitHub の Actions で手動実行（workflow_dispatch）された最新の成功から `sng-Windows-X64` を落として `$W\bin` に展開してもらう
 
 2 と 3 では、以下の `stage.ps1` に毎回 `-Sng "$W\bin\sng.exe" -Actor "$W\bin\actor.exe"` を付ける（`-Stop` のときも）。
 
