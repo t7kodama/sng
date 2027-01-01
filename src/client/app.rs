@@ -6,6 +6,7 @@
 use super::conn::Conn;
 use super::dialog::{Candidate, Dialog, Outcome};
 use super::flow::{Flow, Key, Step};
+use super::history::{Entry, History};
 use super::keys::is_key;
 use super::notify;
 use super::termview::{Act, FlowBand, TermView};
@@ -122,6 +123,8 @@ struct App {
     window_focused: bool,
     /// Open the next pane that gets spawned.
     open_spawned: bool,
+    /// Goes to the history when it has been spawned.
+    launched: Option<Entry>,
     /// A tab we opened before the state that mentions it has arrived.
     awaited: Option<TabId>,
     /// The pane we asked the server to focus, until it says so too.
@@ -203,6 +206,7 @@ pub fn run(config: Config) -> Result<()> {
         toast: None,
         window_focused: true,
         open_spawned: false,
+        launched: None,
         awaited: None,
         focusing: None,
         hush: None,
@@ -716,11 +720,15 @@ impl App {
             ServerMsg::Bye => self.quit = Some(String::new()),
             ServerMsg::Error(e) => {
                 self.held = None;
+                self.launched = None;
                 self.toast(e, theme::RED);
             }
             ServerMsg::Spawned { pane, tab } => {
                 if let Some(h) = &mut self.held {
                     h.pane = Some(pane);
+                }
+                if let Some(Err(e)) = self.launched.take().map(|e| History::load(&crate::paths::runtime()).add(e)) {
+                    self.toast(say!("not added to the history: {e}", "起動履歴に保存できませんでした: {e}"), theme::AMBER);
                 }
                 if std::mem::take(&mut self.open_spawned) {
                     self.awaited = Some(tab);
@@ -1027,7 +1035,7 @@ impl App {
     fn launch(&mut self, split: Option<Dir>) {
         let split = split.and_then(|d| Some((self.current()?, d)));
         let cwd = split.and_then(|(p, _)| self.world.pane(p)).map(|p| PathBuf::from(&p.cwd)).filter(|d| d.is_dir());
-        self.dialog = Some(Dialog::launch(&self.config, cwd.unwrap_or_else(|| self.cwd.clone()), split));
+        self.dialog = Some(Dialog::launch(&self.config, cwd.unwrap_or_else(|| self.cwd.clone()), split, History::load(&crate::paths::runtime())));
     }
 
     fn end(&mut self) {
@@ -1232,7 +1240,7 @@ impl App {
                 self.open(p)?;
             }
             Outcome::Do(m) => {
-                self.dialog = None;
+                self.launched = self.dialog.take().and_then(|mut d| d.launched());
                 self.open_spawned = matches!(&m, ClientMsg::Spawn(s) if s.split.is_none());
                 match &m {
                     ClientMsg::Spawn(_) => self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() }),

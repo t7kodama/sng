@@ -26,7 +26,7 @@ cargo install --locked --git https://github.com/t7kodama/sng sng
 sng
 ```
 
-Press `n` on the top screen, and choose an agent and a folder.
+Press `n` on the top screen, and choose an agent and a folder. What you started last is chosen already, and `ctrl+r` lists what came before it.
 
 You can also start agents from the command line:
 
@@ -187,6 +187,7 @@ The "SINGULARITY INDEX" is computed from the number of agents at work and their 
 - With a light background, try `force_dark = true`
 - On Windows, some terminals do not pass on `shift+enter`
 - When the pane you are using ends, keys are ignored until your hands rest (0.7 seconds), so that they do not reach another agent
+- Commands you start from the dialog, with their arguments and folders, are kept in `launches.json`, next to `session.json`: the last 50, not encrypted. They are sent nowhere, but programs that run as you, such as the agents, can read them. **To keep a command with an API key or the like out of it, start the command with a blank.** In the history, `del` removes one and `shift+del` all of them
 - There is no support for agents on other machines over SSH, no plugins, and no way for agents to talk to each other
 
 ## How it works
