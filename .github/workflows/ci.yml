@@ -1,7 +1,6 @@
 name: ci
-# Every push is tested on Linux. macOS and Windows cost ten and two times as many minutes,
-# so they run only when asked to: Actions > ci > Run workflow, or `gh workflow run ci`.
-# That also builds the programs for all three.
+# Every push is tested on all three systems, which costs nothing in a public repository.
+# That also builds the programs for them.
 on:
   push:
   pull_request:
@@ -22,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
