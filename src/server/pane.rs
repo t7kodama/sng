@@ -60,6 +60,18 @@ fn size(cols: u16, rows: u16) -> PtySize {
     PtySize { cols: cols.max(2), rows: rows.max(1), pixel_width: 0, pixel_height: 0 }
 }
 
+/// The file to start for a program. npm puts a shell script without an extension next to
+/// `codex.cmd`, and Windows cannot start that one.
+#[cfg(windows)]
+fn runnable(path: &std::ffi::OsStr, program: &str) -> Option<PathBuf> {
+    if program.contains(['/', '\\']) {
+        return None;
+    }
+    // shortcut: cmd.exe reads the arguments of a batch file once more, so `%` and `"` in them
+    // can change; quote for it if an agent is ever started with such.
+    std::env::split_paths(path).flat_map(|dir| ["exe", "com", "cmd", "bat"].map(|e| dir.join(format!("{program}.{e}")))).find(|f| f.is_file())
+}
+
 impl Pane {
     /// Starts a process. `on_signal` is called from background threads.
     pub fn spawn(launch: &Launch, on_signal: impl Fn(Signal) + Send + Sync + 'static) -> Result<Pane> {
@@ -79,6 +91,10 @@ impl Pane {
         let foreign: Vec<String> = cmd.iter_full_env_as_str().map(|(k, _)| k.to_string()).filter(|k| FOREIGN_PREFIXES.iter().any(|p| k.starts_with(p))).collect();
         for k in foreign {
             cmd.env_remove(k);
+        }
+        #[cfg(windows)]
+        if let Some(file) = cmd.get_env("PATH").and_then(|p| runnable(p, program)) {
+            cmd.get_argv_mut()[0] = file.into();
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -360,6 +376,18 @@ mod windows_tests {
         let (p, rx) = spawn(&["cmd.exe", "/c", "echo hello from cmd& exit 3"]);
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(3));
         wait_for(&p, "hello from cmd");
+    }
+
+    #[test]
+    fn a_batch_file_is_started_rather_than_the_script_next_to_it() {
+        // What npm installs.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.path().join("tool.cmd"), "@echo started with %1\r\n").unwrap();
+        let path = format!("{};{}", dir.path().display(), std::env::var("PATH").unwrap());
+        let env = std::env::vars().filter(|(k, _)| !k.eq_ignore_ascii_case("PATH")).chain([("PATH".into(), path)]).collect();
+        let p = Pane::spawn(&Launch { argv: vec!["tool".into(), "this".into()], cwd: std::env::temp_dir(), env, cols: 60, rows: 8, scrollback: 100 }, |_| {}).unwrap();
+        wait_for(&p, "started with this");
     }
 
     #[test]
