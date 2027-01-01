@@ -93,6 +93,11 @@ impl Buffer {
         self.write(x, y, text, |under| Style { fg, bg: under, attrs })
     }
 
+    /// Whether the character here takes the next cell, too.
+    fn is_wide(&self, x: u16, y: u16) -> bool {
+        x + 1 < self.w && self.get(x, y).ch != '\0' && self.get(x + 1, y).ch == '\0'
+    }
+
     fn write(&mut self, x: i32, y: i32, text: &str, style: impl Fn(Color) -> Style) -> i32 {
         let mut at = x;
         let mut last = None;
@@ -225,8 +230,11 @@ impl Painter {
             out.push_str("\x1b[?25l\x1b[0m\x1b[2J");
         }
         let start = out.len();
+        // shortcut: a sign in the last corner scrolls a console that gives it two columns; leave
+        // that corner blank if an application ever puts one there.
+        let mut hit = false;
         for y in 0..next.h {
-            self.paint_row(next, y, tolerance, &mut out);
+            hit = self.paint_row(next, y, tolerance, hit, &mut out);
         }
         let painted = out.len() > start;
         let hidden = self.cursor.is_none_or(|c| !c.visible);
@@ -262,36 +270,107 @@ impl Painter {
         format!("\x1b[?2026h{out}\x1b[?2026l").into_bytes()
     }
 
-    fn paint_row(&mut self, next: &Buffer, y: u16, tolerance: u8, out: &mut String) {
+    /// Paints what has changed in a row, and its first two cells if something has run into them.
+    /// Returns whether this row may have run into the next one.
+    fn paint_row(&mut self, next: &Buffer, y: u16, tolerance: u8, hit: bool, out: &mut String) -> bool {
+        let row = next.at(0, y)..next.at(0, y) + next.w as usize;
+        if !hit && row.clone().all(|i| same(&next.cells[i], &self.shown.cells[i], tolerance)) {
+            return false;
+        }
+        let forced = self.tangled(&next.cells[row.clone()], &self.shown.cells[row], tolerance, hit);
         // Column the terminal's cursor is known to be at.
         let mut at = None;
         let mut x = 0;
         while x < next.w {
             let i = next.at(x, y);
-            let cell = &next.cells[i];
-            let wide = x + 1 < next.w && next.cells[i + 1].ch == '\0' && cell.ch != '\0';
-            let step = if wide { 2 } else { 1 };
-            let same = same(cell, &self.shown.cells[i], tolerance) && (!wide || self.shown.cells[i + 1].ch == '\0');
-            if same {
-                x += step;
-                continue;
+            let wide = next.is_wide(x, y);
+            let forced = forced.get(x as usize) == Some(&true);
+            if !forced && same(&next.cells[i], &self.shown.cells[i], tolerance) && (!wide || self.shown.cells[i + 1].ch == '\0') {
+                x += 1 + wide as u16;
+            } else if ambiguous(next.cells[i].ch) {
+                x = self.paint_run(next, x, y, out);
+                at = None;
+            } else {
+                x = self.paint_cell(next, x, y, &mut at, out);
             }
-            if at != Some(x) {
-                let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
-            }
-            self.set_pen(Style { fg: cell.fg, bg: cell.bg, attrs: cell.attrs & !(attr::WRAPPED | attr::PAD) }, out);
-            out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
-            if let Some(e) = &cell.extra {
-                out.push_str(e);
-            }
-            // Terminals disagree about the width of some characters; do not rely on it.
-            at = (!width_varies(cell)).then_some(x + step);
-            self.shown.cells[i] = cell.clone();
-            if wide {
-                self.shown.cells[i + 1] = next.cells[i + 1].clone();
-            }
-            x += step;
         }
+        forced.last() == Some(&true) && ambiguous(next.get(next.w - 1, y).ch)
+    }
+
+    /// Which cells of a row to paint even if they have not changed; empty if none. Where signs
+    /// take two columns, nobody knows where the text of a run is: paint all of it or nothing.
+    fn tangled(&self, new: &[Cell], old: &[Cell], tolerance: u8, hit: bool) -> Vec<bool> {
+        let w = new.len();
+        if !hit && !new.iter().zip(old).any(|(a, b)| ambiguous(a.ch) || ambiguous(b.ch)) {
+            return Vec::new();
+        }
+        let mut forced = vec![false; w];
+        forced[..w.min(2)].fill(hit);
+        let mut x = 0;
+        while x < w {
+            // Runs that overlap, before and now, belong together.
+            let (from, mut end, mut nexts) = (x, x, [x; 2]);
+            while x == from || x < end {
+                for (cells, next) in [new, old].into_iter().zip(&mut nexts) {
+                    if x >= *next && ambiguous(cells[x].ch) {
+                        let reach;
+                        (_, *next, reach) = run(cells, x);
+                        end = end.max(reach);
+                    }
+                }
+                x += 1;
+            }
+            if end > from && (from..x).any(|i| forced[i] || !same(&new[i], &old[i], tolerance)) {
+                forced[from..x].fill(true);
+            }
+        }
+        forced
+    }
+
+    /// Paints a run and returns where to go on. Where signs take two columns they push the text
+    /// into the gap behind it, so the blanks there go first.
+    fn paint_run(&mut self, next: &Buffer, x: u16, y: u16, out: &mut String) -> u16 {
+        let row = next.at(0, y);
+        let (end, go_on, _) = run(&next.cells[row..row + next.w as usize], x as usize);
+        let (start, mut at, mut pushed) = (x, None, 0);
+        let mut x = x;
+        while (x as usize) < end {
+            let sign = ambiguous(next.get(x, y).ch) as u16;
+            pushed += sign;
+            let beyond = x + next.is_wide(x, y) as u16 + pushed >= next.w;
+            if x == start || beyond {
+                // What might end up beyond the edge goes back to where it belongs.
+                (at, pushed) = (None, sign);
+                for blank in end..go_on {
+                    self.paint_cell(next, blank as u16, y, &mut at, out);
+                }
+                at = None;
+            }
+            x = self.paint_cell(next, x, y, &mut at, out);
+        }
+        go_on as u16
+    }
+
+    /// Paints one character and returns the column after it.
+    fn paint_cell(&mut self, next: &Buffer, x: u16, y: u16, at: &mut Option<u16>, out: &mut String) -> u16 {
+        let i = next.at(x, y);
+        let cell = &next.cells[i];
+        let end = x + 1 + next.is_wide(x, y) as u16;
+        if *at != Some(x) {
+            let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+        }
+        self.set_pen(Style { fg: cell.fg, bg: cell.bg, attrs: cell.attrs & !(attr::WRAPPED | attr::PAD) }, out);
+        out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+        if let Some(e) = &cell.extra {
+            out.push_str(e);
+        }
+        // Terminals disagree about the width of some characters; do not rely on it.
+        *at = (!width_varies(cell)).then_some(end);
+        for x in x..end {
+            let i = next.at(x, y);
+            self.shown.cells[i] = next.cells[i].clone();
+        }
+        end
     }
 
     fn set_pen(&mut self, s: Style, out: &mut String) {
@@ -354,6 +433,33 @@ fn same(a: &Cell, b: &Cell, tolerance: u8) -> bool {
         _ => a == b,
     };
     a.ch == b.ch && a.attrs == b.attrs && a.extra == b.extra && near(a.bg, b.bg) && (a.ch == ' ' && a.attrs == 0 || near(a.fg, b.fg))
+}
+
+/// The text from a sign on, up to a line, or to a gap with room for the columns its signs might
+/// add: where it ends, where what follows starts, and how far it might reach.
+fn run(cells: &[Cell], x: usize) -> (usize, usize, usize) {
+    let (mut end, mut reach) = (x, x);
+    loop {
+        reach = cells.len().min(reach + 1 + ambiguous(cells[end].ch) as usize);
+        end += 1;
+        if cells[end..reach].iter().all(|c| c.ch == ' ') {
+            return (end, reach, reach);
+        }
+        if matches!(cells[end].ch, '─'..='▟') {
+            return (end, end, reach);
+        }
+    }
+}
+
+/// Signs like `●`, `→` and `…`, to which consoles with a Japanese font give two columns.
+/// So do they to Greek and Cyrillic, which `width_cjk` leaves out. Lines and blocks stay
+/// narrow there, and the top screen is made of them.
+fn ambiguous(ch: char) -> bool {
+    match ch {
+        ..='~' | '─'..='▟' => false,
+        '\u{391}'..='\u{3C9}' | '\u{401}'..='\u{451}' => true,
+        _ => ch.width() == Some(1) && ch.width_cjk() == Some(2),
+    }
 }
 
 fn width_varies(c: &Cell) -> bool {
@@ -421,25 +527,73 @@ mod tests {
         assert_eq!((b.get(2, 0).ch, b.get(3, 0).ch), ('y', ' '));
     }
 
+    /// Pseudo-random edits of a buffer of 40 x 10.
+    fn scribble(b: &mut Buffer, rng: &mut crate::gfx::rng::Rng) {
+        let words = ["a", "xyz ", "日本", "が\u{3099}", "▀▄", "ﾈｵ", "—", "✻ go", "● ", "↑↓", "…", "──"];
+        for _ in 0..rng.below(12) {
+            let style = Style {
+                fg: [Color::Default, Color::Idx(3), Color::Idx(200), Color::Rgb(9, 200, 30)][rng.below(4)],
+                bg: [Color::Default, Color::Idx(12), Color::Rgb(1, 2, 3)][rng.below(3)],
+                attrs: [0, attr::BOLD, attr::UNDERLINE | attr::ITALIC, attr::REVERSE | attr::DIM][rng.below(4)],
+            };
+            b.text(rng.below(40) as i32, rng.below(10) as i32, words[rng.below(words.len())], style);
+        }
+    }
+
     #[test]
     fn diff_replay_matches_buffer() {
-        // Pseudo-random edits, replayed through a terminal, must always end up identical.
+        // Replayed through a terminal, the edits must always end up identical.
         let mut rng = crate::gfx::rng::Rng::new(7);
         let mut o = Outer::new(40, 10);
         let mut b = Buffer::new(40, 10);
-        let words = ["a", "xyz ", "日本", "が\u{3099}", "▀▄", "ﾈｵ", "—", "✻ go"];
         for _ in 0..300 {
-            for _ in 0..rng.below(12) {
-                let style = Style {
-                    fg: [Color::Default, Color::Idx(3), Color::Idx(200), Color::Rgb(9, 200, 30)][rng.below(4)],
-                    bg: [Color::Default, Color::Idx(12), Color::Rgb(1, 2, 3)][rng.below(3)],
-                    attrs: [0, attr::BOLD, attr::UNDERLINE | attr::ITALIC, attr::REVERSE | attr::DIM][rng.below(4)],
-                };
-                b.text(rng.below(40) as i32, rng.below(10) as i32, words[rng.below(words.len())], style);
-            }
+            scribble(&mut b, &mut rng);
             o.show(&b);
             o.assert_shows(&b);
         }
+    }
+
+    /// What a console shows that gives signs two columns, as those with a Japanese font do.
+    fn show_wide(o: &mut Outer, b: &Buffer) -> Vec<Vec<Cell>> {
+        let bytes = String::from_utf8(o.1.present(b, None, 0)).unwrap();
+        o.0.feed(bytes.replace(['●', '↑', '↓', '→', '…', '—', 'Д', 'а'], "国").as_bytes());
+        o.0.view().lines.clone()
+    }
+
+    #[test]
+    fn nothing_is_left_behind_where_signs_take_two_columns() {
+        let mut rng = crate::gfx::rng::Rng::new(7);
+        let mut o = Outer::new(40, 10);
+        let mut b = Buffer::new(40, 10);
+        for round in 0..300 {
+            scribble(&mut b, &mut rng);
+            b.text(39, 9, " ", Style::default()); // a sign in the last corner would scroll
+            let (after_edits, afresh) = (show_wide(&mut o, &b), show_wide(&mut Outer::new(40, 10), &b));
+            for (y, (a, b)) in after_edits.iter().zip(&afresh).enumerate() {
+                let chars = |r: &[Cell]| r.iter().map(|c| (c.ch, c.fg, c.bg)).collect::<Vec<_>>();
+                assert_eq!(chars(a), chars(b), "round {round}, row {y}");
+            }
+            for (x, y) in (0..400).map(|i| (i % 40, i / 40)) {
+                let line = b.get(x, y).ch;
+                if matches!(line, '─'..='▟') {
+                    assert_eq!(after_edits[y as usize][x as usize].ch, line, "round {round}: {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signs_that_take_two_columns_hide_no_text() {
+        let mut b = Buffer::new(24, 5);
+        b.text(0, 0, "● ann  設定→保存 ok", RED);
+        b.text(0, 1, "●3/10  a…", RED);
+        b.text(0, 2, "↑↓… を  ok", RED);
+        b.text(0, 3, "→Да  ok", RED);
+        b.text(0, 4, "→→abcdefghijklmnopqrstu", RED);
+        let rows = show_wide(&mut Outer::new(24, 5), &b);
+        let text = |r: &[Cell]| r.iter().map(|c| c.ch).filter(|c| *c != '\0').collect::<String>().trim_end().to_string();
+        assert_eq!([0, 1, 2, 3].map(|y| text(&rows[y])), ["国ann  設定国保存ok", "国3/10 a国", "国国国 を  ok", "国国国  ok"]);
+        assert!(rows[4].get(23).is_none_or(|c| c.ch == ' '), "pushed beyond its end");
     }
 
     #[test]
