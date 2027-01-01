@@ -74,8 +74,7 @@ fn answering_brings_up_the_next_one() {
         t.wait_text("BLOCKED 3");
         t.keys(" ");
         for (who, key) in [("ann", "a"), ("bob", "b"), ("cid", "c")] {
-            wait_flow(&t, who);
-            std::thread::sleep(Duration::from_millis(600)); // read it
+            read(&t, who);
             t.keys(&format!("{key}\r"));
         }
         t.wait("the top screen, once nobody waits", |l| l[0].contains("AGENTS 4") && l[0].contains("FLOW"));
@@ -230,7 +229,9 @@ fn an_instruction_names_its_receivers() {
 /// Waits until FLOW shows an agent and a person would have read it.
 fn read(t: &Terminal, who: &str) {
     wait_flow(t, who);
-    std::thread::sleep(Duration::from_millis(650));
+    // Keys are ignored for 0.5 s after the new screen has come to rest, and it is found here
+    // while it still slides in, which takes long on a slow machine.
+    std::thread::sleep(Duration::from_millis(1000));
 }
 
 #[test]
@@ -269,7 +270,7 @@ fn an_unfinished_message_keeps_the_screen() {
     t.keys(" ");
     read(&t, "ann");
     t.keys("1\r");
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(20)); // after 0.5 s it would be bob's turn
     t.keys("also ");
     std::thread::sleep(Duration::from_millis(1500)); // thinking, or composing
     t.keys("this\r");
