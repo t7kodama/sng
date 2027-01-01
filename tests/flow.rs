@@ -263,15 +263,19 @@ fn whoever_was_answered_last_can_be_told_more() {
 #[test]
 fn an_unfinished_message_keeps_the_screen() {
     let c = Crew::new("off", "");
-    c.add("ann", &[("WORK", "3")]);
+    c.add("ann", &[("WORK", "5")]);
     c.add("bob", &[]);
     let t = Terminal::open(&c.s, 120, 32);
     t.wait_text("BLOCKED 2");
     t.keys(" ");
     read(&t, "ann");
     t.keys("1\r");
-    std::thread::sleep(Duration::from_millis(20)); // after 0.5 s it would be bob's turn
-    t.keys("also ");
+    // By hand: what comes while ann still seems to ask is no message yet, and after 0.5 s
+    // without a key it would be bob's turn.
+    for ch in "also ".chars() {
+        t.keys(&ch.to_string());
+        std::thread::sleep(Duration::from_millis(200));
+    }
     std::thread::sleep(Duration::from_millis(1500)); // thinking, or composing
     t.keys("this\r");
     read(&t, "bob");
