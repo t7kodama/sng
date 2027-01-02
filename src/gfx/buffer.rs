@@ -226,6 +226,8 @@ impl Painter {
         let mut out = String::new();
         if (self.shown.w, self.shown.h) != (next.w, next.h) {
             self.shown = Buffer::new(next.w, next.h);
+            // Unlike any cell, so that blanks are painted too: see client::console.
+            self.shown.cells.iter_mut().for_each(|c| c.ch = '\u{1}');
             (self.pen, self.cursor) = (None, None);
             out.push_str("\x1b[?25l\x1b[0m\x1b[2J");
         }
@@ -656,6 +658,12 @@ mod tests {
         assert!(p.present(&b, None, 5).is_empty());
         b.fill(shade(108));
         assert!(!p.present(&b, None, 5).is_empty(), "compared with what is on screen, not with the last frame");
+    }
+
+    #[test]
+    fn a_full_frame_has_its_blanks_too() {
+        let s = String::from_utf8(Painter::new(Depth::True).present(&Buffer::new(4, 2), None, 0)).unwrap();
+        assert_eq!(s.matches(' ').count(), 8, "{s:?}");
     }
 
     #[test]
