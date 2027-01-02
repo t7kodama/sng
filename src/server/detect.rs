@@ -89,9 +89,11 @@ fn agy(screen: &[String]) -> Option<Status> {
     if dialog && !has(&below, "tab complete") {
         return Some(Status::Blocked);
     }
-    let above = tail(&screen[..prompt? - 1], 12);
+    // Messages that wait for their turn are listed between the spinner and the box.
+    let above: Vec<&str> = tail(&screen[..prompt? - 1], usize::MAX).into_iter().filter(|l| !l.trim_start().starts_with('▸')).collect();
+    let above = &above[above.len().saturating_sub(12)..];
     let under = below.iter().position(|l| is_rule(l))? + 1;
-    if has(&above, "needs approval for") && has(&above, "ctrl+k approve") {
+    if has(above, "needs approval for") && has(above, "ctrl+k approve") {
         return Some(Status::Blocked);
     }
     // shortcut: knows the spinners of the default and the winter theme, extend when another season brings its own.
