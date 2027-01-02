@@ -23,7 +23,7 @@
 
 | OS | ファイル |
 |---|---|
-| Linux（x64） | `sng-linux-x64.tar.gz` |
+| Linux（x64、glibc 2.35 以降） | `sng-linux-x64.tar.gz` |
 | macOS（Apple シリコン） | `sng-macos-arm64.tar.gz` |
 | Windows（x64） | `sng-windows-x64.zip` |
 

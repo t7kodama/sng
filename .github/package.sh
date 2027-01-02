@@ -18,10 +18,6 @@ cargo tree --locked -p sng -e normal,no-proc-macro --target "$target" --prefix n
       \( -iname 'licen[sc]e*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'copyright*' -o -iname 'unlicense*' \) -exec cat {} +
   done >"$dir/LICENSE-THIRD-PARTY.txt"
 
-case $target in
-  *musl*) printf '\n======== musl (MIT) https://musl.libc.org\n\nCopyright © 2005-2020 Rich Felker, et al.\n' >>"$dir/LICENSE-THIRD-PARTY.txt" ;;
-esac
-
 cd target/dist
 case $target in
   *windows*) "$SYSTEMROOT/System32/tar.exe" -acf "$name.zip" "$name" ;;

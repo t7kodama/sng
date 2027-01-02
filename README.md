@@ -23,7 +23,7 @@ Download the file for your system from the [latest release](https://github.com/t
 
 | System | File |
 |---|---|
-| Linux (x64) | `sng-linux-x64.tar.gz` |
+| Linux (x64, glibc 2.35 or later) | `sng-linux-x64.tar.gz` |
 | macOS (Apple silicon) | `sng-macos-arm64.tar.gz` |
 | Windows (x64) | `sng-windows-x64.zip` |
 

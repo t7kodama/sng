@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: linux-x64, target: x86_64-unknown-linux-musl, program: target/x86_64-unknown-linux-musl/release/sng }
+          - { os: ubuntu-latest }
           - { os: macos-latest, name: macos-arm64, target: aarch64-apple-darwin, program: target/release/sng }
           - { os: windows-latest, name: windows-x64, target: x86_64-pc-windows-msvc, program: target/release/sng.exe }
     name: test (${{ matrix.os }}) # main requires these names
@@ -58,25 +58,30 @@ jobs:
             target/release/sng
             target/release/sng.exe
             target/release/actor.exe
-      # Linked statically, one program runs on any Linux, however old its C library.
-      - if: runner.os == 'Linux' # temporary measurement
-        run: |
-          rustup target add ${{ matrix.target }}
-          for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do cargo test --release --lib --no-run --target $t; done
-          for i in 1 2 3 4 5; do for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
-            echo "MEASURE alone $t $(cargo test --release --lib --target $t frames_fit -- --nocapture 2>/dev/null | grep 'per frame')"
-          done; done
-          for i in 1 2 3; do for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
-            echo "MEASURE together $t $(cargo test --release --lib --target $t -- --nocapture 2>/dev/null | grep 'per frame')"
-          done; done
-      - if: runner.os == 'Linux'
-        run: |
-          rustup target add ${{ matrix.target }}
-          cargo test --release --no-fail-fast --target ${{ matrix.target }}
-      - run: bash .github/package.sh ${{ matrix.program }} ${{ matrix.target }} sng-${{ matrix.name }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: matrix.target
+        run: bash .github/package.sh ${{ matrix.program }} ${{ matrix.target }} sng-${{ matrix.name }}
+      - if: matrix.target
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.name }}
+          path: target/dist/sng-*
+          if-no-files-found: error
+
+  # The file for Linux. It runs on systems with the same C library or a later one, so it is built on an old one.
+  # Not with musl: that takes twice as long to draw.
+  linux-x64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked --release --no-fail-fast -- --skip frames_fit_the_budget
+      - run: cargo test --locked --release --lib frames_fit_the_budget # alone, as the others slow it down
+      - run: bash .github/package.sh target/release/sng x86_64-unknown-linux-gnu sng-linux-x64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x64
           path: target/dist/sng-*
           if-no-files-found: error
 
@@ -94,7 +99,7 @@ jobs:
   # Signs the files for a release. The jobs above run the code of every crate, so they cannot sign.
   attest:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [lint, audit, test, resize]
+    needs: [lint, audit, test, linux-x64, resize]
     runs-on: ubuntu-latest
     permissions:
       id-token: write # the certificate of the signature
