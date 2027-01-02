@@ -755,7 +755,7 @@ fn grow(conn: &mut Conn, p: &Plan, at: PaneId, path: &mut Vec<bool>, ids: &mut H
 /// Starts one pane. An agent that cannot be started leaves a shell in its place, so that
 /// the others keep theirs.
 fn start(conn: &mut Conn, m: &Move, split: Option<(PaneId, Dir)>, failed: &mut Vec<String>) -> Result<(PaneId, TabId)> {
-    let spec = SpawnSpec { argv: m.argv.clone(), cwd: Some(m.cwd.clone()), name: m.name.clone(), split, env: environment() };
+    let spec = SpawnSpec { argv: m.argv.clone(), cwd: Some(m.cwd.clone()), name: m.name.clone(), split, env: environment(), private: false };
     std::thread::sleep(if m.argv.is_empty() { Duration::ZERO } else { SPACING });
     let answer = match conn.request(ClientMsg::Spawn(spec.clone())) {
         Err(e) if !m.argv.is_empty() => {

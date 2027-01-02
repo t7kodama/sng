@@ -47,7 +47,7 @@ done"#,
         argv.extend(args.iter().map(|s| s.to_string()));
         let mut env: Vec<_> = std::env::vars().collect();
         env.push(("SNG_BIN".into(), BIN.into()));
-        let p = c.spawn_spec(SpawnSpec { argv, cwd: Some(cwd), split, env, name: None });
+        let p = c.spawn_spec(SpawnSpec { argv, cwd: Some(cwd), split, env, ..Default::default() });
         c.wait_text(p, "ready");
         if !say.is_empty() {
             c.type_in(p, &format!("{say}\r"));
@@ -292,4 +292,90 @@ fn a_command_line_call_wakes_nobody() {
     assert!(d.saved().contains("one-talk"), "but it is still remembered");
     let mut c = d.s.client(); // someone opens the screen
     c.until("both", |c| c.state.panes.len() == 2);
+}
+
+/// Opens a shell in a folder and types a command that starts a claude there.
+fn typed(d: &Den, c: &mut Client, folder: &str, command: &str) -> PaneId {
+    let cwd = d.s.path().join(folder);
+    std::fs::create_dir_all(&cwd).unwrap();
+    let path = format!("{}:{}", d.s.path().display(), std::env::var("PATH").unwrap());
+    let env = std::env::vars().filter(|(k, _)| k != "PATH").chain([("SNG_BIN".into(), BIN.into()), ("PATH".into(), path)]).collect();
+    let p = c.spawn_spec(SpawnSpec { argv: vec!["sh".into()], cwd: Some(cwd), env, ..Default::default() });
+    c.type_in(p, &format!("{command}\r"));
+    c.wait_text(p, "ready");
+    c.until("a claude", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Claude));
+    p
+}
+
+/// Stops the server and starts it with our claude in its PATH.
+fn reopen(d: &mut Den) -> Client {
+    d.s.cli(&["stop"]);
+    d.s.child.take().unwrap().wait().unwrap();
+    d.starts();
+    d.s.envs = vec![("SNG_BIN".into(), BIN.into()), ("PATH".into(), format!("{}:{}", d.s.path().display(), std::env::var("PATH").unwrap()))];
+    d.s.begin();
+    d.s.client()
+}
+
+#[test]
+fn what_was_typed_into_a_shell_comes_back_without_its_powers() {
+    let mut d = Den::new("");
+    let mut c = d.s.client();
+    typed(&d, &mut c, "typed", "claude --dangerously-skip-permissions --model opus --mcp-config x --tools Read");
+    d.wait_saved("--tools");
+    assert!(!d.saved().contains("--dangerously") && !d.saved().contains("--mcp-config"), "{}", d.saved());
+    let mut c = reopen(&mut d);
+    c.until("it", |c| c.state.panes.len() == 1 && c.state.panes[0].kind == Kind::Claude);
+    let p = c.state.panes[0].id;
+    c.wait_text(p, "ready");
+    assert_eq!(d.starts(), ["typed|--model opus --tools Read --continue"]);
+}
+
+#[test]
+fn nobody_comes_back_without_their_sandbox() {
+    let mut d = Den::new("");
+    let mut c = d.s.client();
+    // Any program that starts another and waits for it.
+    typed(&d, &mut c, "inner", "perl -e 'system @ARGV' claude --dangerously-skip-permissions");
+    let cwd = d.s.path().join("outer");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let argv = ["perl", "-e", "system @ARGV", d.s.path().join("claude").to_str().unwrap()].map(String::from).to_vec();
+    let env = std::env::vars().chain([("SNG_BIN".into(), BIN.into())]).collect();
+    let outer = c.spawn_spec(SpawnSpec { argv, cwd: Some(cwd), env, ..Default::default() });
+    c.until("a claude", |c| c.pane(outer).is_some_and(|p| p.kind == Kind::Claude));
+    let start = Instant::now();
+    while d.saved().matches("\"wrapped\": true").count() != 2 {
+        assert!(start.elapsed() < Duration::from_secs(6), "{}", d.saved());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut c = reopen(&mut d);
+    let said = loop {
+        if let ServerMsg::Error(e) = c.recv() {
+            break e;
+        }
+    };
+    assert!(said.contains("inner") && said.contains("outer"), "{said}");
+    c.send(ClientMsg::List);
+    while !matches!(c.recv(), ServerMsg::State(_)) {}
+    assert_eq!(c.state.panes.iter().map(|p| &p.kind).collect::<Vec<_>>(), [&Kind::Other, &Kind::Other], "shells in their place");
+    assert!(d.starts().is_empty());
+}
+
+#[test]
+fn a_private_command_is_not_written_down() {
+    let mut d = Den::new("");
+    let mut c = d.s.client();
+    let cwd = d.s.path().join("quiet");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let argv = [d.s.path().join("claude").to_str().unwrap(), "--model", "opus", "--append-system-prompt", "KEY-1"].map(String::from).to_vec();
+    let env = std::env::vars().chain([("SNG_BIN".into(), BIN.into())]).collect();
+    let p = c.spawn_spec(SpawnSpec { argv, cwd: Some(cwd), env, private: true, ..Default::default() });
+    c.wait_text(p, "ready");
+    d.wait_saved("opus");
+    assert!(!d.saved().contains("KEY-1"), "{}", d.saved());
+    let mut c = reopen(&mut d);
+    c.until("it", |c| c.state.panes.len() == 1);
+    let p = c.state.panes[0].id;
+    c.wait_text(p, "ready");
+    assert_eq!(d.starts(), ["quiet|--model opus"]);
 }

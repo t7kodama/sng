@@ -107,7 +107,7 @@ Also useful with many agents:
 | `/` | Find an agent by name, task, folder or message |
 | `1`–`99` | Open by number. With ten or more agents, sng waits a moment for a second digit. A digit that comes too late, or an `enter` right after the number, does not reach the terminal |
 | `m` / `a` | Mark the selected agent / mark everyone who is free |
-| `i` | Send one instruction to everyone marked. The recipients are shown above the input. sng looks at each screen before it types and again before it confirms, leaves out shells and agents that are asking something, and tells you who did not get it |
+| `i` | Send one instruction to everyone marked. The recipients are shown above the input. sng looks at each screen before it types and again before it confirms, leaves out shells, agents that are asking something and agents whose screen it cannot read, and tells you who did not get it |
 
 The effects pause by themselves when the cards run out of room for text, when more than half of the effects would be hidden, or when the CPU is busy. The whole screen then belongs to the cards and the list. In a terminal of 200×55 characters, the effects run with up to about 40 agents. They return when there is room again. To keep them running, set `auto_calm = false`.
 
@@ -147,6 +147,8 @@ Drag to select; releasing the button copies. A double click selects a word, a tr
 After `sng stop`, a reboot or a crash, `sng` puts everything back in place.
 
 - What comes back: tabs, splits, folders, names, the agents' conversations, and the options they were started with, such as `--model` or the permission mode. Shells open anew in the same folder
+- An agent that you started by typing `claude` or the like into a shell comes back as the command of that name in your PATH. It keeps options such as `--model` and `--tools`, but not those that weaken its protection, such as `--dangerously-skip-permissions`, or load files, such as `--mcp-config`. The same goes for an agent started directly if it has an option that sng does not know
+- An agent that ran inside another command than a shell, such as a sandbox or `sudo`, is not started again. sng opens a shell in the same folder and says so. Some cannot be told apart, such as `sandbox-exec` on macOS when used from a shell
 - Agents that were interrupted join the waiting list with the reason, for example "stopped in the middle of its work". Go through them with FLOW and tell them to continue
 - A prompt on the command line is not repeated, so no work is done twice. Commands that ran in a shell are not run again either
 - What you ended yourself (`x`, `sng kill`) stays ended. If an agent ends on its own, it is kept on record for about 20 seconds, because the machine may be shutting down
@@ -206,8 +208,9 @@ The "SINGULARITY INDEX" is computed from the number of agents at work and their 
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
 - On Windows, some terminals do not pass on `shift+enter`
+- On Windows, agents installed with npm (`claude.cmd` and the like) cannot be given every argument: none with `"`, `%` or a line break, and none with `&` `|` `<` `>` `^` but without a blank. Windows would run a part of them as a command, so sng shows an error instead. In `cmd.exe`, such an agent also has to write `.\` in front of commands in its folder, as in `.\gradlew`
 - When the pane you are using ends, keys are ignored until your hands rest (0.7 seconds), so that they do not reach another agent
-- Commands you start from the dialog, with their arguments and folders, are kept in `launches.json`, next to `session.json`: the last 50, not encrypted. They are sent nowhere, but programs that run as you, such as the agents, can read them. **To keep a command with an API key or the like out of it, start the command with a blank.** In the history, `del` removes one and `shift+del` all of them
+- Commands you start from the dialog, with their arguments and folders, are kept in `launches.json`, next to `session.json`: the last 50, not encrypted. They are sent nowhere, but programs that run as you, such as the agents, can read them. **To keep a command with an API key or the like out of it, start the command with a blank.** For an agent, `session.json` then has only harmless options such as `--model`, and the others do not come back. In the history, `del` removes one and `shift+del` all of them
 - There is no support for agents on other machines over SSH, no plugins, and no way for agents to talk to each other
 
 ## How it works

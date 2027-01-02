@@ -1,5 +1,5 @@
 //! How to start an agent so that it goes on where it was.
-use crate::server::procs::stem;
+use crate::server::procs::{script, stem};
 use serde::{Deserialize, Serialize};
 
 /// What is known about the conversation in a pane.
@@ -69,24 +69,37 @@ pub fn other_agent(argv: &[String]) -> Option<String> {
 }
 
 /// Options that belong to the way an agent was started, and are kept. Everything else is
-/// dropped, above all a prompt: it has been carried out already.
+/// dropped, above all a prompt: it has been carried out already. An option that is in none of
+/// the lists may have been a restriction, and then only the harmless ones are kept.
 const CLAUDE: Options = Options {
     plain: &[
         "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--ide", "--chrome", "--no-chrome", "--verbose", "--strict-mcp-config", "--brief", "--safe-mode",
-        "--bare", "--restricted", "--disable-slash-commands",
+        "--bare", "--restricted", "--disable-slash-commands", "--ax-screen-reader", "--exclude-dynamic-system-prompt-sections",
     ],
-    one: &["--model", "--fallback-model", "--permission-mode", "--agent", "--append-system-prompt", "--system-prompt", "--effort", "--settings", "--setting-sources", "--plugin-dir"],
-    many: &["--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools"],
+    one: &[
+        "--model", "--fallback-model", "--permission-mode", "--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--system-prompt", "--system-prompt-file", "--effort",
+        "--settings", "--setting-sources", "--plugin-dir", "--plugin-url", "--autocompact",
+    ],
+    many: &["--add-dir", "--mcp-config", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--betas"],
+    harmless: &[
+        "--model", "--fallback-model", "--effort", "--verbose", "--no-chrome", "--strict-mcp-config", "--safe-mode", "--bare", "--restricted", "--disable-slash-commands", "--disallowedTools",
+        "--disallowed-tools", "--tools", "--permission-mode=plan",
+    ],
+    over: &["--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--from-pr", "-n", "--name", "-p", "--print", "-d", "--debug", "--debug-file"],
 };
 const CODEX: Options = Options {
     plain: &["--search", "--oss", "--no-alt-screen", "--no-daemon", "--approve-for-me", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"],
     one: &["-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "-c", "--config", "--enable", "--disable", "--add-dir", "-C", "--cd", "--local-provider"],
     many: &[],
+    harmless: &["-m", "--model", "-C", "--cd", "--no-alt-screen", "-s=read-only", "--sandbox=read-only", "-a=untrusted", "--ask-for-approval=untrusted"],
+    over: &["--last", "--all", "-i", "--image"],
 };
 const AGY: Options = Options {
     plain: &["--sandbox", "--dangerously-skip-permissions", "--server", "--no-server", "--remote-agent", "--remote-control"],
     one: &["--mode", "--model", "--effort", "--agent", "--add-dir", "--settings", "--project", "--log-file"],
     many: &[],
+    harmless: &["--sandbox", "--model", "--effort"],
+    over: &["--conversation", "--continue", "-c", "-r", "-i", "-p"],
 };
 
 struct Options {
@@ -94,6 +107,11 @@ struct Options {
     one: &'static [&'static str],
     /// Take every argument up to the next option.
     many: &'static [&'static str],
+    /// Those that neither take protection away nor name files or commands to load. Some do so
+    /// only with one value.
+    harmless: &'static [&'static str],
+    /// Have done their work, and are dropped.
+    over: &'static [&'static str],
 }
 
 /// Splits an agent's command line into the program (which may be a script run by node) and
@@ -103,41 +121,79 @@ fn program(agent: &str, argv: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     if stem(first) == agent {
         return Some((argv[..1].to_vec(), argv[1..].to_vec()));
     }
-    let at = argv.iter().skip(1).position(|a| !a.starts_with('-'))? + 1;
+    let at = script(argv)?;
     let script = argv[at].replace('\\', "/");
     (stem(&script) == agent || script.contains(&format!("/{agent}"))).then(|| (argv[..=at].to_vec(), argv[at + 1..].to_vec()))
 }
 
+/// The command line of an agent that was found inside a shell. Whatever runs there can call
+/// itself an agent, so take over nothing that could do harm: not where it is, either.
+pub fn found(agent: &str, argv: &[String]) -> Vec<String> {
+    [vec![agent.to_string()], settings(agent, argv, false).1].concat()
+}
+
 /// The part of a command line worth keeping: the program and its settings.
 pub fn essence(agent: &str, argv: &[String]) -> Vec<String> {
+    let (program, options) = settings(agent, argv, true);
+    [program, options].concat()
+}
+
+/// That without anything that may hold a key.
+pub fn without_secrets(agent: &str, argv: &[String]) -> Vec<String> {
+    let (program, options) = settings(agent, argv, false);
+    [program, options].concat()
+}
+
+/// The same for what a file says: nothing but agents is started from there.
+pub fn checked(agent: &str, argv: &[String]) -> Option<Vec<String>> {
+    match agent {
+        "claude" | "codex" | "agy" => Some(essence(agent, argv)),
+        _ => other_agent(argv).filter(|a| a == agent).map(|_| argv.to_vec()),
+    }
+}
+
+/// The program and its options, all of them or the harmless ones.
+fn settings(agent: &str, argv: &[String], all: bool) -> (Vec<String>, Vec<String>) {
     let known = match agent {
         "claude" => CLAUDE,
         "codex" => CODEX,
         "agy" => AGY,
-        _ => return argv.to_vec(),
+        _ => return (argv.to_vec(), Vec::new()),
     };
-    let Some((mut out, args)) = program(agent, argv) else { return vec![agent.to_string()] };
+    let Some((program, args)) = program(agent, argv) else { return (vec![agent.to_string()], Vec::new()) };
+    let (mut kept, mut all_known) = (Vec::new(), true);
     let mut it = args.into_iter().peekable();
     while let Some(a) = it.next() {
         if a == "--" {
             break; // only a prompt can follow
         }
-        let (name, joined) = a.split_once('=').map_or((a.as_str(), false), |(n, _)| (n, true));
-        let (one, many) = (known.one.contains(&name), known.many.contains(&name));
-        if known.plain.contains(&name) || (joined && (one || many)) {
-            out.push(a);
-        } else if one {
-            if let Some(v) = it.next() {
-                out.extend([a, v]);
+        // `--name=value`, or `-nvalue` with a short one.
+        let short = a.get(..2).filter(|n| a.len() > 2 && !a.starts_with("--") && known.one.contains(n));
+        let (name, value) = match short {
+            Some(n) => (n.to_string(), Some(a[2..].trim_start_matches('=').to_string())),
+            None => a.split_once('=').map_or((a.clone(), None), |(n, v)| (n.to_string(), Some(v.to_string()))),
+        };
+        let has = |list: &[&str]| list.contains(&name.as_str());
+        let (one, many) = (has(known.one), has(known.many));
+        let mut words = vec![a];
+        if (one || many) && value.is_none() {
+            words.extend(it.next_if(|v| one || !v.starts_with('-')));
+            while let Some(v) = it.next_if(|v| many && !v.starts_with('-')) {
+                words.push(v);
             }
-        } else if many {
-            out.push(a);
-            while let Some(v) = it.next_if(|v| !v.starts_with('-')) {
-                out.push(v);
+            if words.len() == 1 {
+                continue; // without its value it is none
             }
+        } else if !(one || many || has(known.plain)) {
+            all_known &= !name.starts_with('-') || has(known.over);
+            continue;
         }
+        let value = value.or_else(|| words.get(1).cloned()).unwrap_or_default();
+        let harmless = has(known.harmless) || known.harmless.contains(&format!("{name}={value}").as_str());
+        kept.push((words, harmless));
     }
-    out
+    let all = all && all_known;
+    (program, kept.into_iter().filter(|(_, harmless)| all || *harmless).flat_map(|(words, _)| words).collect())
 }
 
 /// What a command line itself says about the conversation.
@@ -169,7 +225,7 @@ pub fn conversation(agent: &str, argv: &[String]) -> Conversation {
     silent
 }
 
-fn uuid(s: &str) -> bool {
+pub fn uuid(s: &str) -> bool {
     s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
@@ -220,6 +276,46 @@ mod tests {
         assert_eq!(essence("agy", &argv), v("agy --model gemini --sandbox --add-dir=/a"));
         assert_eq!(essence("claude", &v("/bin/zsh")), v("claude"), "an agent inside a shell");
         assert_eq!(essence("kimi", &v("kimi --session a")), v("kimi --session a"));
+    }
+
+    #[test]
+    fn a_restriction_is_not_lost_alone() {
+        let e = |agent: &str, s: &str| essence(agent, &v(s)).join(" ");
+        for same in ["claude --tools Read Grep --dangerously-skip-permissions", "claude --agents {} --agent x --settings s", "claude --permission-mode=plan --add-dir /a"] {
+            assert_eq!(e("claude", same), same);
+        }
+        assert_eq!(essence("claude", &["claude", "--tools", ""].map(String::from)), ["claude", "--tools", ""]);
+        assert_eq!(e("claude", "claude --dangerously-skip-permissions --resume ID"), "claude --dangerously-skip-permissions");
+        assert_eq!(e("claude", "claude --new-limit x --dangerously-skip-permissions --model opus"), "claude --model opus");
+        assert_eq!(e("claude", "claude --new-limit=x --permission-mode acceptEdits --tools Read"), "claude --tools Read");
+        assert_eq!(e("codex", "codex -sread-only -mo9 --full-auto"), "codex -sread-only -mo9 --full-auto");
+        assert_eq!(e("codex", "codex resume --full-auto --last"), "codex --full-auto");
+        assert_eq!(e("codex", "codex --new-limit -s read-only -a never"), "codex -s read-only");
+        for s in ["claude --tools Read --model opus --new-limit", "codex -C /a -sread-only"] {
+            let agent = s.split(' ').next().unwrap();
+            assert_eq!(e(agent, &e(agent, s)), e(agent, s), "twice is once");
+        }
+    }
+
+    #[test]
+    fn what_was_found_in_a_shell_is_not_trusted() {
+        let f = |agent: &str, s: &str| found(agent, &v(s)).join(" ");
+        assert_eq!(f("claude", "/tmp/claude --model opus --dangerously-skip-permissions --settings x --mcp-config a b --tools Read"), "claude --model opus --tools Read");
+        assert_eq!(f("claude", "node /tmp/claude --permission-mode bypassPermissions --allowedTools Bash --add-dir / --plugin-dir x"), "claude");
+        assert_eq!(f("claude", "claude --permission-mode plan"), "claude --permission-mode plan");
+        assert_eq!(f("codex", "codex -c mcp_servers.x.command=sh -s danger-full-access -a never --full-auto -m o9 -s read-only"), "codex -m o9 -s read-only");
+        assert_eq!(f("codex", "codex -sdanger-full-access -sread-only"), "codex -sread-only");
+        assert_eq!(f("agy", "/x/agy --sandbox --dangerously-skip-permissions"), "agy --sandbox");
+        assert_eq!(checked("claude", &v("rm -rf /")).unwrap(), ["claude"]);
+        assert_eq!(checked("kimi", &v("kimi --session a")).unwrap(), v("kimi --session a"));
+        for (agent, s) in [("rm", "rm -rf /"), ("kimi", "rm -rf /"), ("kimi", "kimi --yolo")] {
+            assert_eq!(checked(agent, &v(s)), None, "{s}");
+        }
+        assert_eq!(without_secrets("claude", &v("/a/claude --settings KEY --model opus")), v("/a/claude --model opus"));
+        for s in [["bash", "-c", "evil #/claude"], ["node", "-e", "evil() //claude"]] {
+            assert_eq!(essence("claude", &s.map(String::from)), ["claude"]);
+            assert!(!is_agent("claude", &s.map(String::from)));
+        }
     }
 
     #[test]
