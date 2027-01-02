@@ -59,6 +59,16 @@ jobs:
             target/release/sng.exe
             target/release/actor.exe
       # Linked statically, one program runs on any Linux, however old its C library.
+      - if: runner.os == 'Linux' # temporary measurement
+        run: |
+          rustup target add ${{ matrix.target }}
+          for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do cargo test --release --lib --no-run --target $t; done
+          for i in 1 2 3 4 5; do for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            echo "MEASURE alone $t $(cargo test --release --lib --target $t frames_fit -- --nocapture 2>/dev/null | grep 'per frame')"
+          done; done
+          for i in 1 2 3; do for t in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            echo "MEASURE together $t $(cargo test --release --lib --target $t -- --nocapture 2>/dev/null | grep 'per frame')"
+          done; done
       - if: runner.os == 'Linux'
         run: |
           rustup target add ${{ matrix.target }}
