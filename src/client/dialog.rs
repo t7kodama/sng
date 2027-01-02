@@ -347,7 +347,9 @@ impl Dialog {
     pub fn wheel(&mut self, down: bool) {
         if let Dialog::Launch(l) = self {
             let last = l.history.entries().len().saturating_sub(1);
-            l.browsing = l.browsing.map(|at| if down { (at + 3).min(last) } else { at.saturating_sub(3) });
+            if let Some(at) = l.browsing {
+                l.turn(Some(if down { (at + 3).min(last) } else { at.saturating_sub(3) }));
+            }
         }
     }
 
@@ -578,8 +580,8 @@ impl Launcher {
         match e.code {
             KeyCode::Esc => self.turn(None),
             KeyCode::Enter => self.recall(at),
-            KeyCode::Up | KeyCode::BackTab => self.browsing = Some((at + n - 1) % n),
-            KeyCode::Down | KeyCode::Tab => self.browsing = Some((at + 1) % n),
+            KeyCode::Up | KeyCode::BackTab => self.turn(Some((at + n - 1) % n)),
+            KeyCode::Down | KeyCode::Tab => self.turn(Some((at + 1) % n)),
             KeyCode::Delete if e.modifiers.contains(KeyModifiers::SHIFT) => self.wiping = true,
             KeyCode::Delete | KeyCode::Backspace => self.forget(at),
             _ => {}

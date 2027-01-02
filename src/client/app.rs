@@ -722,7 +722,8 @@ impl App {
             ServerMsg::Error(e) => {
                 self.held = None;
                 // shortcut: taken for the answer to the oldest start. If it is about something else,
-                // the history may miss an entry; number the requests if that matters.
+                // the history may miss an entry, or get that of a later start which then fails;
+                // number the requests if that matters.
                 self.launched.pop_front();
                 self.toast(e, theme::RED);
             }
