@@ -230,8 +230,6 @@ impl Painter {
             out.push_str("\x1b[?25l\x1b[0m\x1b[2J");
         }
         let start = out.len();
-        // shortcut: a sign in the last corner scrolls a console that gives it two columns; leave
-        // that corner blank if an application ever puts one there.
         let mut hit = false;
         for y in 0..next.h {
             hit = self.paint_row(next, y, tolerance, hit, &mut out);
@@ -347,6 +345,9 @@ impl Painter {
                 at = None;
             }
             x = self.paint_cell(next, x, y, &mut at, out);
+            // Stay behind what has been painted, wherever that is: the place the next character
+            // should have may be taken.
+            at = Some(x);
         }
         go_on as u16
     }
@@ -360,7 +361,9 @@ impl Painter {
             let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
         }
         self.set_pen(Style { fg: cell.fg, bg: cell.bg, attrs: cell.attrs & !(attr::WRAPPED | attr::PAD) }, out);
-        out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+        // A sign in the last corner would scroll a console that gives it two columns.
+        let corner = end == next.w && y + 1 == next.h && ambiguous(cell.ch);
+        out.push(if cell.ch == '\0' || corner { ' ' } else { cell.ch });
         if let Some(e) = &cell.extra {
             out.push_str(e);
         }
@@ -529,7 +532,7 @@ mod tests {
 
     /// Pseudo-random edits of a buffer of 40 x 10.
     fn scribble(b: &mut Buffer, rng: &mut crate::gfx::rng::Rng) {
-        let words = ["a", "xyz ", "日本", "が\u{3099}", "▀▄", "ﾈｵ", "—", "✻ go", "● ", "↑↓", "…", "──"];
+        let words = ["a", "xyz ", "日本", "が\u{3099}", "▀▄", "ﾈｵ", "—", "✻ go", "● ", "↑↓", "…", "──", "→e\u{301}x", "★ok", "●✓z"];
         for _ in 0..rng.below(12) {
             let style = Style {
                 fg: [Color::Default, Color::Idx(3), Color::Idx(200), Color::Rgb(9, 200, 30)][rng.below(4)],
@@ -548,6 +551,7 @@ mod tests {
         let mut b = Buffer::new(40, 10);
         for _ in 0..300 {
             scribble(&mut b, &mut rng);
+            b.text(39, 9, " ", Style::default()); // no sign is painted there
             o.show(&b);
             o.assert_shows(&b);
         }
@@ -556,7 +560,7 @@ mod tests {
     /// What a console shows that gives signs two columns, as those with a Japanese font do.
     fn show_wide(o: &mut Outer, b: &Buffer) -> Vec<Vec<Cell>> {
         let bytes = String::from_utf8(o.1.present(b, None, 0)).unwrap();
-        o.0.feed(bytes.replace(['●', '↑', '↓', '→', '…', '—', 'Д', 'а'], "国").as_bytes());
+        o.0.feed(bytes.replace(['●', '↑', '↓', '→', '…', '—', 'Д', 'а', '★'], "国").as_bytes());
         o.0.view().lines.clone()
     }
 
@@ -567,7 +571,6 @@ mod tests {
         let mut b = Buffer::new(40, 10);
         for round in 0..300 {
             scribble(&mut b, &mut rng);
-            b.text(39, 9, " ", Style::default()); // a sign in the last corner would scroll
             let (after_edits, afresh) = (show_wide(&mut o, &b), show_wide(&mut Outer::new(40, 10), &b));
             for (y, (a, b)) in after_edits.iter().zip(&afresh).enumerate() {
                 let chars = |r: &[Cell]| r.iter().map(|c| (c.ch, c.fg, c.bg)).collect::<Vec<_>>();
@@ -584,16 +587,32 @@ mod tests {
 
     #[test]
     fn signs_that_take_two_columns_hide_no_text() {
-        let mut b = Buffer::new(24, 5);
+        let mut b = Buffer::new(24, 8);
         b.text(0, 0, "● ann  設定→保存 ok", RED);
         b.text(0, 1, "●3/10  a…", RED);
         b.text(0, 2, "↑↓… を  ok", RED);
         b.text(0, 3, "→Да  ok", RED);
         b.text(0, 4, "→→abcdefghijklmnopqrstu", RED);
-        let rows = show_wide(&mut Outer::new(24, 5), &b);
+        // Nor where terminals disagree about other characters as well.
+        b.text(0, 5, "●e\u{301}b  ok", RED);
+        b.text(0, 6, "★ab  ok", RED);
+        b.text(0, 7, "→✓❤\u{fe0f}b   ok", RED);
+        let rows = show_wide(&mut Outer::new(24, 8), &b);
         let text = |r: &[Cell]| r.iter().map(|c| c.ch).filter(|c| *c != '\0').collect::<String>().trim_end().to_string();
         assert_eq!([0, 1, 2, 3].map(|y| text(&rows[y])), ["国ann  設定国保存ok", "国3/10 a国", "国国国 を  ok", "国国国  ok"]);
         assert!(rows[4].get(23).is_none_or(|c| c.ch == ' '), "pushed beyond its end");
+        assert_eq!([5, 6, 7].map(|y| text(&rows[y])), ["国eb ok", "国ab ok", "国✓❤b  ok"]);
+    }
+
+    #[test]
+    fn a_sign_in_the_last_corner_does_not_scroll() {
+        let mut o = Outer::new(8, 3);
+        let mut b = Buffer::new(8, 3);
+        b.text(0, 0, "top", RED);
+        for text in ["→→→", "x→→", "  →"] {
+            b.text(5, 2, text, RED);
+            assert_eq!(show_wide(&mut o, &b)[0].iter().map(|c| c.ch).collect::<String>().trim_end(), "top", "{text}");
+        }
     }
 
     #[test]
