@@ -36,10 +36,10 @@ fn claude(title: &str, screen: &[String]) -> Option<Status> {
     if bottom.iter().any(|l| claude_busy_line(l)) {
         return Some(Status::Working);
     }
-    // The prompt box: a `❯` line between two rules.
+    // The prompt box: a `❯` line between two rules. What has been sent looks like it, but has none above.
     let boxed = rule.is_some_and(|last| {
-        let above = screen[..last].iter().rposition(|l| is_rule(l)).map_or(0, |i| i + 1);
-        screen[above..last].iter().any(|l| l.trim_start().starts_with('❯'))
+        let above = screen[..last].iter().rposition(|l| is_rule(l));
+        above.is_some_and(|i| screen[i + 1].trim_start().starts_with('❯'))
     });
     (boxed || lead == Some('✳')).then_some(Status::Idle)
 }
@@ -385,6 +385,8 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(claude("", include_str!("../../tests/screens/claude-idle.txt")), Some(Status::Idle));
         assert!(matches!(claude("", include_str!("../../tests/screens/claude-working.txt")), Some(Status::Working | Status::Idle)));
         assert_eq!(claude("", "─────\n Allow it?\n ❯ 1. Yes\n   2. No\n Enter to accept · Esc to go back"), None);
+        let reworded = include_str!("../../tests/screens/claude-permission.txt").replace("Do you want to proceed?", "Shall it run?").replace("esc to cancel", "esc to go back");
+        assert_eq!(claude("", &reworded), None, "what was sent before is no input line");
         // With a title that gives nothing away, the screen has to do.
         let x = |s| codex("proj", s);
         assert_eq!(x(include_str!("../../tests/screens/codex-idle.txt")), Some(Status::Idle));
