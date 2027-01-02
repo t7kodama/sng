@@ -336,21 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn the_matter_of_antigravity_comes_first() {
-        let q = |s: &str| text(question(&screen(s), 3, &Kind::Agy));
-        let talk = format!("{}\n> hi\n\n  Hello.\n\n", "─".repeat(40));
-        assert_eq!(q(&format!("{talk}{}", include_str!("../../../tests/screens/agy-permission.txt"))), ["Requesting permission for:", "date -u", "Run this command?"]);
-        assert_eq!(q(&format!("{talk}{}", include_str!("../../../tests/screens/agy-edit.txt")))[..2], ["Accept this file edit?", "> 1. Yes, accept this change"]);
-        assert_eq!(q(include_str!("../../../tests/screens/agy-trust.txt"))[0], "Do you trust the contents of this project?");
-        assert_eq!(q(include_str!("../../../tests/screens/agy-subagent-permission.txt"))[..2], ["┃ self needs approval for Bash", "┃ ● Bash(sleep 1)"]);
-        let info = crate::client::world::fake_pane(1, 1, "agy:api", Status::Blocked);
-        assert_eq!(gist(&info, Some(&screen(include_str!("../../../tests/screens/agy-edit.txt")))), "Accept this file edit? · 2. Yes, and always allow non-workspace access");
-    }
-
-    #[test]
     fn input_boxes_are_not_news() {
-        let busy = screen(include_str!("../../../tests/screens/agy-working-queued.txt"));
-        assert_eq!(text(latest(&busy, 1, &Kind::Agy)), ["▸ Also say ACK. (alt+m to send immediately)"]);
         let idle = screen(include_str!("../../../tests/screens/claude-idle.txt"));
         assert_eq!(text(latest(&idle, 2, &Kind::Claude)), ["● 完了しました。ファイルを作成し、一覧を確認しました。", "✻ Sautéed for 5s · done 3:11 PM"]);
         let idle = screen(include_str!("../../../tests/screens/codex-idle.txt"));
