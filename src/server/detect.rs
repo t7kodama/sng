@@ -81,7 +81,8 @@ fn agy(screen: &[String]) -> Option<Status> {
     let prompt = (1..screen.len()).rev().find(|&i| screen[i].trim_start().starts_with('>') && is_rule(&screen[i - 1]) && screen[i..].iter().any(|l| is_rule(l)));
     // Dialogs take the place of the box, so they are below what was sent last.
     let below = tail(&screen[prompt.map_or(0, |i| i + 1)..], 30);
-    let keys = below.iter().rposition(|l| l.contains("↑/↓") && l.to_lowercase().contains("navigate"));
+    // "enter submit" comes instead while an answer is typed into the dialog.
+    let keys = below.iter().rposition(|l| (l.contains("↑/↓") && l.to_lowercase().contains("navigate")) || l.trim_start().starts_with("enter submit"));
     let asks = below.iter().position(|l| l.trim_end().ends_with('?'));
     let chooses = |l: &&str| l.trim_start().strip_prefix("> ").is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l[1..].starts_with(". "));
     let dialog = keys.is_some_and(|i| has(&below[i..], "esc to cancel")) || asks.is_some_and(|i| below[i..].iter().any(chooses)) || has(&below, "do you trust the contents of this project?");
@@ -339,6 +340,31 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         }
         for s in [include_str!("../../tests/screens/agy-working-winter.txt"), include_str!("../../tests/screens/agy-working-queued.txt")] {
             assert_eq!(agy(s), Some(Status::Working), "{s}");
+        }
+    }
+
+    #[test]
+    fn screens_of_antigravity_1_6_7() {
+        // Captured from the real program, connected to a local server that plays the model.
+        for s in [
+            include_str!("../../tests/screens/agy-1.6.7-permission.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-permission-amend.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-create-file.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-edit.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-file-access.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-question.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-question-multi.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-question-write-in.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-subagent-permission.txt"),
+            include_str!("../../tests/screens/agy-1.6.7-trust.txt"),
+        ] {
+            assert_eq!(agy(s), Some(Status::Blocked), "{s}");
+        }
+        for s in [include_str!("../../tests/screens/agy-1.6.7-working.txt"), include_str!("../../tests/screens/agy-1.6.7-working-queued.txt")] {
+            assert_eq!(agy(s), Some(Status::Working), "{s}");
+        }
+        for s in [include_str!("../../tests/screens/agy-1.6.7-idle.txt"), include_str!("../../tests/screens/agy-1.6.7-done.txt")] {
+            assert_eq!(agy(s), Some(Status::Idle), "{s}");
         }
     }
 

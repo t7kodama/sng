@@ -1,0 +1,26 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.7
+     ▀▀▀▀▀▀       Gemini API key
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
+   ▄▀▀    ▀▀▄     /tmp/agycheck/work
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> 外書 の確認
+
+● Edited 1 file (agy-outside.txt) (ctrl+o to expand)
+
+Create file
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/home/me/agy-outside.txt  +1
+  1  +  hello
+Reason: outside workspace
+
+Allow creation of this file?
+> 1. Yes, allow creation
+  2. Yes, and always allow non-workspace access
+  3. No, deny creation
+
+  ↑/↓ navigate · f full diff
+esc to cancel                                                                                      Gemini 4 Neon · high · ⚑ 1 needs you · alt+[ agents

@@ -183,7 +183,7 @@ The "SINGULARITY INDEX" is computed from the number of agents at work and their 
 ## Good to know
 
 - How well it is tested: on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
-- **Antigravity CLI has not been tested with the real `agy`.** How sng reads its state and its input box is based on published captures of its screen and on its documentation. The captures of its dialogs end at version 1.5.25, so with 1.6 or later, sng may miss that it waits for you
+- With Antigravity CLI, how sng reads the state and the input box was checked on Linux with the real `agy` 1.6.7 (the answers of the AI were simulated). sng goes by the text on the screen, so with other versions it may miss that `agy` waits for you. The real `agy` has not been tested on macOS and Windows
 - Debian and Ubuntu have a package `sng`, a tool for PNG images, whose command has the same name
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
