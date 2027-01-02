@@ -96,6 +96,7 @@ impl Slot {
         let agent = match self.info.kind {
             Kind::Claude => Some("claude".to_string()),
             Kind::Codex => Some("codex".to_string()),
+            Kind::Agy => Some("agy".to_string()),
             Kind::Other => resume::other_agent(&self.info.argv),
         };
         // A finished command has nothing to come back for; an agent that broke has.
@@ -311,6 +312,7 @@ pub fn from_state(state: &State) -> Saved {
             let agent = match p.kind {
                 Kind::Claude => Some("claude".to_string()),
                 Kind::Codex => Some("codex".to_string()),
+                Kind::Agy => Some("agy".to_string()),
                 Kind::Other => resume::other_agent(&p.argv),
             };
             let talk = agent.as_ref().map_or(Conversation::None, |a| match resume::conversation(a, &p.argv) {

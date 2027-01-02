@@ -33,8 +33,8 @@ impl Screen {
         let at = self.cursor.y as usize;
         let y = (0..=at).rev().find(|y| !first(*y).is_whitespace())?;
         let known = match first(y) {
-            '❯' => y > 0 && first(y - 1) == '─', // Claude Code, between two rules
-            '›' => true,                         // Codex
+            '❯' | '>' => y > 0 && first(y - 1) == '─', // Claude Code and Antigravity CLI, between two rules
+            '›' => true,                               // Codex
             _ => false,
         };
         if !known {
@@ -171,6 +171,7 @@ pub fn fake_pane(id: PaneId, tab: TabId, name: &str, status: Status) -> PaneInfo
     let kind = match name.split(':').next() {
         Some("claude") => Kind::Claude,
         Some("codex") => Kind::Codex,
+        Some("agy") => Kind::Agy,
         _ => Kind::Other,
     };
     PaneInfo {
@@ -238,6 +239,10 @@ mod tests {
         assert_eq!(screen(&["● ok", rule, "❯ Try something", rule], (2, 2), 2..20), Some(false), "a hint is dimmed");
         assert_eq!(screen(&["› hello", "• Working", "", "› Ask Codex to do anything", "", "  model"], (2, 3), 2..30), Some(false));
         assert_eq!(screen(&["› hello", "• Working", "", "› and then", "", "  model"], (10, 3), 0..0), Some(true));
+        // Antigravity CLI.
+        assert_eq!(screen(&[rule, "> ask me", "  ok", rule, ">", rule, "? for shortcuts"], (2, 4), 0..0), Some(false));
+        assert_eq!(screen(&[rule, "> ask me", "  ok", rule, "> hello", rule], (7, 4), 0..0), Some(true));
+        assert_eq!(screen(&["> a quotation", ""], (0, 1), 0..0), None);
         // No input line in sight, or not one we know.
         assert_eq!(screen(&["❯ ask me", "● working"], (0, 2), 0..0), None);
         assert_eq!(screen(&["$ ls"], (4, 0), 0..0), None);

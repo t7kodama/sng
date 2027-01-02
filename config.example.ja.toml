@@ -17,7 +17,7 @@ restore = true           # 終了や再起動のあと sng を開くと、エー
 shell = []               # シェルのコマンド。空ならシステムの既定。例: ["fish"] ["pwsh.exe"]
 scrollback = 10000       # さかのぼれる行数
 
-# 起動ダイアログの一覧。書くと既定の 3 つを置き換えます。command が空ならシェル
+# 起動ダイアログの一覧。書くと既定の 4 つを置き換えます。command が空ならシェル
 [[agents]]
 name = "Claude Code"
 command = ["claude"]
@@ -29,3 +29,7 @@ command = ["codex"]
 [[agents]]
 name = "Shell"
 command = []
+
+[[agents]]
+name = "Antigravity"
+command = ["agy"]

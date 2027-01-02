@@ -10,6 +10,7 @@ pub fn detect(kind: &Kind, title: &str, screen: &[String]) -> Option<Status> {
     match kind {
         Kind::Claude => claude(title, screen),
         Kind::Codex => codex(title, screen),
+        Kind::Agy => agy(screen),
         Kind::Other => None,
     }
 }
@@ -72,6 +73,32 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
     bottom.iter().any(|l| l.starts_with('›')).then_some(Status::Idle)
 }
 
+/// Antigravity CLI. Its title says nothing by default, and the line at the bottom differs
+/// between versions and users. So go by the input box, a `>` between two rules.
+fn agy(screen: &[String]) -> Option<Status> {
+    // What has been sent looks like the box, too, but it is further up. So does the first line
+    // of a menu below the box, but no rule follows it.
+    let prompt = (1..screen.len()).rev().find(|&i| screen[i].trim_start().starts_with('>') && is_rule(&screen[i - 1]) && screen[i..].iter().any(|l| is_rule(l)));
+    // Dialogs take the place of the box, so they are below what was sent last.
+    let below = tail(&screen[prompt.map_or(0, |i| i + 1)..], 30);
+    let keys = below.iter().rposition(|l| l.contains("↑/↓") && l.to_lowercase().contains("navigate"));
+    let asks = below.iter().position(|l| l.trim_end().ends_with('?'));
+    let chooses = |l: &&str| l.trim_start().strip_prefix("> ").is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l[1..].starts_with(". "));
+    let dialog = keys.is_some_and(|i| has(&below[i..], "esc to cancel")) || asks.is_some_and(|i| below[i..].iter().any(chooses)) || has(&below, "do you trust the contents of this project?");
+    if dialog && !has(&below, "tab complete") {
+        return Some(Status::Blocked);
+    }
+    let above = tail(&screen[..prompt? - 1], 12);
+    let under = below.iter().position(|l| is_rule(l))? + 1;
+    if has(&above, "needs approval for") && has(&above, "ctrl+k approve") {
+        return Some(Status::Blocked);
+    }
+    // shortcut: knows the spinners of the default and the winter theme, extend when another season brings its own.
+    let spinner = |l: &&str| l.trim_start().split_once(' ').is_some_and(|(s, _)| !s.is_empty() && s.chars().all(|c| is_braille(c) || "∙∗✻❅❆".contains(c)));
+    let busy = above.iter().any(spinner) || below.get(under).is_some_and(|l| l.trim_start().starts_with("esc to cancel"));
+    Some(if busy { Status::Working } else { Status::Idle })
+}
+
 /// What a session is about, as far as its title tells: with many sessions in the same
 /// folder, this is what tells them apart.
 pub fn topic(kind: &Kind, title: &str, cwd: &str) -> String {
@@ -83,7 +110,7 @@ pub fn topic(kind: &Kind, title: &str, cwd: &str) -> String {
     };
     let says_something = |s: &&String| {
         let folder = s.ends_with(place) && (s.contains('~') || s.contains('/') || s.contains('\\') || *s == place);
-        !s.is_empty() && !folder && !matches!(s.to_lowercase().as_str(), "claude code" | "claude" | "codex" | "~")
+        !s.is_empty() && !folder && !matches!(s.to_lowercase().as_str(), "claude code" | "claude" | "codex" | "~") && !s.ends_with("agy.exe")
     };
     parts.iter().find(says_something).cloned().unwrap_or_default()
 }
@@ -117,6 +144,9 @@ mod tests {
     }
     fn codex(title: &str, screen: &str) -> Option<Status> {
         detect(&Kind::Codex, title, &lines(screen))
+    }
+    fn agy(screen: &str) -> Option<Status> {
+        detect(&Kind::Agy, "", &lines(screen))
     }
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(|l| l.to_string()).collect()
@@ -167,6 +197,22 @@ Which database should we use?
 
 Enter to select · ↑/↓ to navigate · Esc to cancel";
 
+    const AGY_TALK: &str = "\
+────────────────────────────────────────
+> why is there one subagent shown as done?
+
+● Read(transcript.jsonl) (ctrl+o to expand)
+
+  • One of them had just finished its work.
+
+";
+
+    const AGY_BOX: &str = "\
+────────────────────────────────────────
+>
+────────────────────────────────────────
+";
+
     #[test]
     fn claude_states() {
         assert_eq!(claude("✳ Fix login", CLAUDE_IDLE), Some(Status::Idle));
@@ -182,7 +228,7 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     fn titles_that_read_the_same_do_so_on_every_screen() {
         let titles = ["", "job", "✳ job", "⠂ job", "⠐ job", "◐ job", "⠧ job | web", "[ ! ] Action Required | web"];
         let screens = ["", CLAUDE_IDLE, CLAUDE_WORKING, CLAUDE_PERMISSION, CLAUDE_QUESTION, "› Ask", "• Working (1s • esc to interrupt)", "Allow command?"].map(lines);
-        for kind in [Kind::Claude, Kind::Codex, Kind::Other] {
+        for kind in [Kind::Claude, Kind::Codex, Kind::Agy, Kind::Other] {
             for (a, b) in titles.iter().flat_map(|a| titles.iter().map(move |b| (a, b))) {
                 if detect(&kind, a, &[]) == detect(&kind, b, &[]) {
                     for s in &screens {
@@ -277,6 +323,50 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
     }
 
     #[test]
+    fn real_screens_of_antigravity() {
+        // Captured by users of herdr: dialogs of 1.1.22 to 1.5.25, work of 1.6.0 and 1.6.4.
+        for s in [
+            include_str!("../../tests/screens/agy-permission.txt"),
+            include_str!("../../tests/screens/agy-permission-statusline.txt"),
+            include_str!("../../tests/screens/agy-file-access.txt"),
+            include_str!("../../tests/screens/agy-edit.txt"),
+            include_str!("../../tests/screens/agy-trust.txt"),
+            include_str!("../../tests/screens/agy-subagent-permission.txt"),
+        ] {
+            assert_eq!(agy(s), Some(Status::Blocked), "{s}");
+            // What has been said before stays above the dialog, and looks like the input box.
+            assert_eq!(agy(&format!("{AGY_TALK}{s}")), Some(Status::Blocked), "{s}");
+        }
+        for s in [include_str!("../../tests/screens/agy-working-winter.txt"), include_str!("../../tests/screens/agy-working-queued.txt")] {
+            assert_eq!(agy(s), Some(Status::Working), "{s}");
+        }
+    }
+
+    #[test]
+    fn antigravity_goes_by_the_input_box() {
+        let idle = format!("{AGY_TALK}{AGY_BOX}? for shortcuts          Gemini 4 Neon · high");
+        assert_eq!(agy(&idle), Some(Status::Idle));
+        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}")), Some(Status::Idle), "whatever the footer says");
+        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}esc to cancel            Gemini 4 Neon · high")), Some(Status::Working));
+        assert_eq!(agy(&format!("{AGY_TALK}⣾ Thinking...\n{AGY_BOX}? for shortcuts")), Some(Status::Working));
+        let menu = "> 1. /compact  Summarize\n  2. /config  Settings\n\n  ↑/↓ Navigate · enter Select · tab Complete\n";
+        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}{menu}? for shortcuts")), Some(Status::Idle), "a menu of commands");
+        let question = "Which database?\n\n> 1. PostgreSQL\n  2. SQLite\n\n  ↑/↓ navigate · enter select · esc skip\nesc to cancel";
+        assert_eq!(agy(&format!("{AGY_TALK}{question}")), Some(Status::Blocked));
+        let bare = "Run this command?\n  1. Yes, run command\n> 2. No, cancel\n";
+        assert_eq!(agy(&format!("{AGY_TALK}{bare}")), Some(Status::Blocked), "whatever the line of keys says");
+        // An answer that quotes a dialog, and a draft that looks like one.
+        let quoted = include_str!("../../tests/screens/agy-permission.txt");
+        assert_eq!(agy(&format!("{AGY_TALK}{quoted}{AGY_BOX}? for shortcuts")), Some(Status::Idle));
+        let draft = AGY_BOX.replace(">\n", "> Tell me\n  which one?\n  1. this\n  2. that\n");
+        assert_eq!(agy(&format!("{AGY_TALK}{draft}? for shortcuts")), Some(Status::Idle));
+        // Neither an input box nor a dialog we know: no verdict.
+        assert_eq!(agy("Loading"), None);
+        assert_eq!(agy(AGY_TALK), None);
+        assert_eq!(agy(""), None);
+    }
+
+    #[test]
     fn dialogs_with_unknown_wording_are_blocked() {
         let auto = include_str!("../../tests/screens/claude-auto-mode-dialog.txt");
         assert_eq!(claude("✳ Claude Code", auto), Some(Status::Blocked));
@@ -293,6 +383,8 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(t(Kind::Codex, "⠧ add tests | web"), "add tests");
         assert_eq!(t(Kind::Codex, "[ ! ] Action Required | add tests | web"), "add tests");
         assert_eq!(t(Kind::Codex, "web"), "");
+        assert_eq!(t(Kind::Agy, "Login flow"), "Login flow");
+        assert_eq!(t(Kind::Agy, r"C:\Users\me\AppData\Local\agy\bin\agy.exe"), "", "what Windows calls it");
         assert_eq!(t(Kind::Other, "vim main.rs"), "vim main.rs");
         assert_eq!(t(Kind::Other, "~/web"), "");
         assert_eq!(t(Kind::Other, "me@host: ~/web"), "", "a shell prompt is not a topic");

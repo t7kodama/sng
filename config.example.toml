@@ -17,7 +17,7 @@ restore = true           # after a stop or a reboot, start the agents again with
 shell = []               # command of the shell, such as ["fish"]; empty is the default of the system
 scrollback = 10000       # lines to scroll back
 
-# What the launch dialog offers. Your list replaces these three. No command: a shell.
+# What the launch dialog offers. Your list replaces these four. No command: a shell.
 [[agents]]
 name = "Claude Code"
 command = ["claude"]
@@ -29,3 +29,7 @@ command = ["codex"]
 [[agents]]
 name = "Shell"
 command = []
+
+[[agents]]
+name = "Antigravity"
+command = ["agy"]

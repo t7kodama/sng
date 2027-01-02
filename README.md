@@ -19,7 +19,7 @@ On the top screen, everything your agents write falls into a black hole. Click a
 
 ## Install
 
-You need Rust 1.89 or later, and the agents you want to run, such as [Claude Code](https://claude.com/claude-code) or [Codex](https://github.com/openai/codex).
+You need Rust 1.89 or later, and the agents you want to run, such as [Claude Code](https://claude.com/claude-code), [Codex](https://github.com/openai/codex) or [Antigravity CLI](https://antigravity.google/docs/overview/?tab=cli).
 
 ```sh
 cargo install --locked --git https://github.com/t7kodama/sng sng
@@ -74,7 +74,7 @@ Agents that are stuck on a question or a permission come first, finished ones af
 When the screen changes while you type, your keys must not reach the wrong agent. These rules see to that, and sng tells you whenever it has dropped something:
 
 - It does not switch until you have stopped typing for 0.5 seconds. If the same agent asks again right away, it stays there
-- **It does not switch while there is text you have not sent**, however long you think about it. sng reads the input box of Claude Code and Codex from the screen, and shows "✎ not sent yet" in the bar
+- **It does not switch while there is text you have not sent**, however long you think about it. sng reads the input box of Claude Code, Codex and Antigravity CLI from the screen, and shows "✎ not sent yet" in the bar
 - It does not switch while you select text, read earlier output, or use another pane of a split (10 seconds)
 - Keys, clicks and `ctrl+]` in the first 0.5 seconds of a new screen are dropped until your hands rest
 - **If you start typing a sentence into a permission dialog that FLOW has opened, it is dropped.** Otherwise the `enter` at its end would approve the request. Numbers, arrows and single letters such as `y` go through. If the question wants a sentence, type it once more
@@ -134,6 +134,7 @@ After `sng stop`, a reboot or a crash, `sng` puts everything back in place.
 - A prompt on the command line is not repeated, so no work is done twice. Commands that ran in a shell are not run again either
 - What you ended yourself (`x`, `sng kill`) stays ended. If an agent ends on its own, it is kept on record for about 20 seconds, because the machine may be shutting down
 - Claude Code's conversations are known from hooks, Codex's from its own records in `~/.codex/sessions`, which sng only reads. If several agents share a folder and cannot be told apart, sng does not guess: it opens the agent's list of conversations
+- Antigravity CLI goes on with the conversation given by `--conversation` at the start, or else with the latest one in the folder, even if nothing was said in the last session. If several of them share a folder, each starts a new conversation: choose the old one with `/resume`
 - If a folder is missing, or the conversation is open somewhere else, the agent is not started, and sng says so. It stays on record and is tried again the next time, until it has failed three times
 - The record is a file only you can read (`session.json`). It contains neither environment variables nor commands you ran in a shell
 
@@ -173,7 +174,7 @@ This recreates your tabs, splits, folders and names from [herdr](https://github.
 | `■` | shell | A plain terminal without an agent |
 | `×` | exited | Has failed, or is a command whose result is still there |
 
-For Claude Code and Codex, sng reads the state from the terminal title and the bottom of the screen. It also notices a `claude` you typed into a shell.
+For Claude Code and Codex, sng reads the state from the terminal title and the bottom of the screen, for Antigravity CLI (`agy`) from the bottom of the screen. It also notices a `claude` you typed into a shell.
 
 Claude Code sessions started by `sng` get hooks for that session through `--settings`, so that sng knows about tools and subagents. **Your own Claude settings are not changed.** To do without, set `claude_hooks = false`.
 
@@ -182,6 +183,7 @@ The "SINGULARITY INDEX" is computed from the number of agents at work and their 
 ## Good to know
 
 - How well it is tested: on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
+- **Antigravity CLI has not been tested with the real `agy`.** How sng reads its state and its input box is based on published captures of its screen and on its documentation. The captures of its dialogs end at version 1.5.25, so with 1.6 or later, sng may miss that it waits for you
 - Debian and Ubuntu have a package `sng`, a tool for PNG images, whose command has the same name
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
@@ -213,7 +215,7 @@ The design notes in [`docs/superpowers/specs`](docs/superpowers/specs) and the s
 
 ## Thanks
 
-The set of features, and the clues that tell what Claude Code and Codex are doing, were learned from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
+The set of features, and the clues that tell what Claude Code, Codex and Antigravity CLI are doing, were learned from [herdr](https://github.com/herdrdev/herdr) (Apache-2.0).
 
 ## License
 
