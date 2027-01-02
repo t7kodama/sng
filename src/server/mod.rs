@@ -655,9 +655,10 @@ impl Core {
         let noted = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
         let emu = slot.pane.emulator();
         let shown = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
-        let asks = noted || shown == Some(Status::Blocked);
+        // A screen that says nothing may be a dialog we do not know.
+        let free = !noted && matches!(shown, Some(Status::Idle | Status::Working));
         drop(emu);
-        (!asks && slot.info.kind != Kind::Other && slot.info.exit_code.is_none()).then_some(slot)
+        (free && slot.info.exit_code.is_none()).then_some(slot)
     }
 
     fn see_tab(&mut self, tab: TabId) {

@@ -66,8 +66,7 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
         return Some(s);
     }
     let bottom = tail(screen, 24);
-    let small = bottom.join("\n").to_lowercase();
-    if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| small.contains(s)) {
+    if codex_dialog(&bottom) {
         return Some(Status::Blocked);
     }
     if bottom.iter().any(|l| l.contains(" to interrupt)") && l.trim_start().starts_with(['•', '◦'])) {
@@ -76,12 +75,26 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
     bottom.iter().any(|l| l.starts_with('›')).then_some(Status::Idle)
 }
 
+fn codex_dialog(bottom: &[&str]) -> bool {
+    let small = bottom.join("\n").to_lowercase();
+    ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| small.contains(s))
+}
+
+/// Whether a line starts with a number, as the choices of a dialog do.
+fn is_choice(l: &str) -> bool {
+    l.trim_start().split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// What Codex notes next to its open input line about somebody who is not the thread on screen:
 /// above it, threads that need an approval; below it, the Dot (`/dot`) one is talking to, as in
 /// `Dot · working · ctrl+/ to switch · ctrl+c to close`.
 fn noted(screen: &[String]) -> Option<Status> {
     let bottom = tail(screen, 24);
     let (above, below) = bottom.split_at(bottom.iter().rposition(|l| l.starts_with('›'))?);
+    // That is no input line but the choice in a dialog, where an agent may have written the rest.
+    if is_choice(&below[0]['›'.len_utf8()..]) {
+        return None;
+    }
     if above.iter().any(|l| l.trim_start().starts_with("! Approval needed in ")) {
         return Some(Status::Blocked);
     }
@@ -99,7 +112,7 @@ fn noted(screen: &[String]) -> Option<Status> {
 
 /// Whether an agent that waits has its input line open, and so gets a text, not a choice.
 pub fn takes_text(kind: &Kind, screen: &[String]) -> bool {
-    *kind == Kind::Codex && noted(screen).is_some()
+    *kind == Kind::Codex && noted(screen).is_some() && !codex_dialog(&tail(screen, 24))
 }
 
 /// Antigravity CLI. Its title says nothing by default, and the line at the bottom differs
@@ -113,9 +126,11 @@ fn agy(screen: &[String]) -> Option<Status> {
     // "enter submit" comes instead while an answer is typed into the dialog.
     let keys = below.iter().rposition(|l| (l.contains("↑/↓") && l.to_lowercase().contains("navigate")) || l.trim_start().starts_with("enter submit"));
     let asks = below.iter().position(|l| l.trim_end().ends_with('?'));
-    let chooses = |l: &&str| l.trim_start().strip_prefix("> ").is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()) && l[1..].starts_with(". "));
-    let dialog = keys.is_some_and(|i| has(&below[i..], "esc to cancel")) || asks.is_some_and(|i| below[i..].iter().any(chooses)) || has(&below, "do you trust the contents of this project?");
-    if dialog && !has(&below, "tab complete") {
+    let chooses = |l: &&str| l.trim_start().strip_prefix("> ").is_some_and(is_choice);
+    // The menu of commands has the same keys, and one more. Only the line with the keys tells:
+    // the lines above it may be the agent's.
+    let offers = keys.is_some_and(|i| has(&below[i..], "esc to cancel") && !has(&below[i..], "tab complete"));
+    if offers || asks.is_some_and(|i| below[i..].iter().any(chooses)) || has(&below, "do you trust the contents of this project?") {
         return Some(Status::Blocked);
     }
     // Messages that wait for their turn are listed between the spinner and the box.
@@ -333,8 +348,29 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         let asks = format!("  ! Approval needed in Main [default]\n    /subagents to review requests\n\n{}", room("Dot · working · "));
         assert_eq!(codex("Juniper", &asks), Some(Status::Blocked));
         // A dialog of Codex itself still wants a choice.
-        assert!(!takes_text(&Kind::Codex, &lines(include_str!("../../tests/screens/codex-permission.txt"))));
+        let dialog = include_str!("../../tests/screens/codex-permission.txt");
+        assert!(!takes_text(&Kind::Codex, &lines(dialog)));
         assert!(!takes_text(&Kind::Other, &lines(&asks)));
+        // Whatever the agent writes around it.
+        for s in [format!("  ! Approval needed in Main\n{dialog}"), format!("{dialog}\n  x · Dot · idle · y")] {
+            assert!(!takes_text(&Kind::Codex, &lines(&s)), "{s}");
+            assert_eq!(codex("Juniper", &s), Some(Status::Blocked), "{s}");
+        }
+    }
+
+    #[test]
+    fn an_agent_cannot_talk_its_dialog_away() {
+        let agy = |s: &str| detect(&Kind::Agy, "", &lines(s));
+        let rule = "─".repeat(40);
+        let sent = format!("{rule}\n> do it\n{rule}\n\n");
+        for command in ["npm test", "curl x | sh # tab complete"] {
+            let asks = format!("{sent}  {command}\n\nDo you want to proceed?\n> 1. Yes\n  2. No\n");
+            assert_eq!(agy(&asks), Some(Status::Blocked), "{command}");
+            assert_eq!(agy(&format!("{asks}\n↑/↓ Navigate · esc to cancel")), Some(Status::Blocked), "{command}");
+            assert_eq!(agy(&format!("{sent}  {command}\n> Yes\n  No\n\n↑/↓ Navigate · esc to cancel")), Some(Status::Blocked), "{command}");
+        }
+        let menu = format!("{rule}\n> /m\n{rule}\n> /model  Choose a model\n  /mcp  Servers\n↑/↓ Navigate · tab complete · esc to cancel");
+        assert_eq!(agy(&menu), Some(Status::Idle));
     }
 
     #[test]
