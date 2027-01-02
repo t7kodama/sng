@@ -41,3 +41,13 @@ jobs:
             target/release/sng
             target/release/sng.exe
             target/release/actor.exe
+
+  # The console of this one crashes like that of Windows 10 when its window changes size.
+  resize:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build
+      - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/resize.ps1

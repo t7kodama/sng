@@ -243,7 +243,7 @@ fn writer(done: Sender<Msg>) -> SyncSender<Vec<u8>> {
             let start = Instant::now();
             // Not longer than for one frame: whoever restores the terminal needs it too.
             let mut out = std::io::stdout().lock();
-            if RESTORED.load(Ordering::SeqCst) || out.write_all(&frame).and_then(|_| out.flush()).is_err() {
+            if RESTORED.load(Ordering::SeqCst) || super::console::write(&mut out, &frame).is_err() {
                 break;
             }
             if done.send(Msg::Written(start.elapsed())).is_err() {
@@ -326,8 +326,11 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut out = std::io::stdout();
         let keyboard = !cfg!(windows) && supports_keyboard_enhancement().unwrap_or(false);
+        if !super::console::enter() {
+            execute!(out, EnterAlternateScreen)?;
+        }
         out.write_all(b"\x1b[22;2t")?; // remember the title
-        execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetTitle("sng"))?;
+        execute!(out, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetTitle("sng"))?;
         if keyboard {
             execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
         }
@@ -349,8 +352,11 @@ fn leave(keyboard: bool) {
     if keyboard {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(out, DisableFocusChange, DisableBracketedPaste, DisableMouseCapture, SetCursorStyle::DefaultUserShape, Show, LeaveAlternateScreen);
+    let _ = execute!(out, DisableFocusChange, DisableBracketedPaste, DisableMouseCapture, SetCursorStyle::DefaultUserShape, Show);
     let _ = out.write_all(b"\x1b[23;2t").and_then(|_| out.flush());
+    if !super::console::leave() {
+        let _ = execute!(out, LeaveAlternateScreen);
+    }
     let _ = disable_raw_mode();
 }
 
@@ -460,6 +466,11 @@ impl App {
                 self.top.update(dt.min(0.25), &self.world, self.size);
                 self.dirty |= self.top.paused() != before;
             }
+            // Our own buffer does not always tell when the window has shrunk.
+            let own = if writing { None } else { super::console::size() };
+            if let Some((w, h)) = own.filter(|s| *s != self.size) {
+                self.handle(Msg::Input(Input::Resize(w, h)))?;
+            }
             if writing || now < due || !(self.dirty || self.animated()) {
                 continue;
             }
@@ -477,6 +488,9 @@ impl App {
             let tolerance = if (self.term.is_some() || !self.top.alive()) && self.transition.is_none() { 0 } else { 2 + (slow * 400.0).min(14.0) as u8 };
             if self.flow.on() && self.term.is_some() && self.transition.is_none() {
                 self.shown.clone_from(&frame);
+            }
+            if own.is_some() {
+                painter.invalidate();
             }
             let mut bytes = painter.present(&frame, cursor, tolerance);
             bytes.append(&mut self.extra);

@@ -1,6 +1,7 @@
 //! The visible half.
 pub mod app;
 pub mod conn;
+pub mod console;
 pub mod dialog;
 pub mod flow;
 pub mod history;
