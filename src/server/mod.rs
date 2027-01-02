@@ -915,7 +915,8 @@ impl Core {
                 drop(emu);
                 if slot.tracker.observe(status, seen, now) {
                     self.version += 1;
-                    if slot.tracker.status() == Status::Working {
+                    // The work of a Dot begins no conversation in Codex's records.
+                    if slot.tracker.status() == Status::Working && !detect::takes_text(&slot.info.kind, &slot.pane.emulator().bottom_text()) {
                         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                         slot.turns.push(now);
                         let old = slot.turns.len().saturating_sub(40);

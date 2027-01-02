@@ -62,6 +62,9 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
     if title.split(' ').any(|w| w.chars().count() == 1 && w.chars().all(is_braille)) {
         return Some(Status::Working);
     }
+    if let Some(s) = noted(screen) {
+        return Some(s);
+    }
     let bottom = tail(screen, 24);
     let small = bottom.join("\n").to_lowercase();
     if ["press enter to confirm or esc to cancel", "enter to submit answer", "enter to submit all", "allow command?", "trust and continue", "press enter to continue", "enter confirm"].iter().any(|s| small.contains(s)) {
@@ -71,6 +74,32 @@ fn codex(title: &str, screen: &[String]) -> Option<Status> {
         return Some(Status::Working);
     }
     bottom.iter().any(|l| l.starts_with('›')).then_some(Status::Idle)
+}
+
+/// What Codex notes next to its open input line about somebody who is not the thread on screen:
+/// above it, threads that need an approval; below it, the Dot (`/dot`) one is talking to, as in
+/// `Dot · working · ctrl+/ to switch · ctrl+c to close`.
+fn noted(screen: &[String]) -> Option<Status> {
+    let bottom = tail(screen, 24);
+    let (above, below) = bottom.split_at(bottom.iter().rposition(|l| l.starts_with('›'))?);
+    if above.iter().any(|l| l.trim_start().starts_with("! Approval needed in ")) {
+        return Some(Status::Blocked);
+    }
+    // shortcut: Codex leaves this out when it lacks the room, so a Dot in a narrow pane counts as idle.
+    below.iter().find_map(|l| {
+        let mut parts = l.trim().split(" · ").skip_while(|p| *p != "Dot").skip(1);
+        match parts.next()? {
+            "working" => Some(Status::Working),
+            "waiting on you" => Some(Status::Blocked),
+            "idle" | "failed" => Some(Status::Idle),
+            _ => None,
+        }
+    })
+}
+
+/// Whether an agent that waits has its input line open, and so gets a text, not a choice.
+pub fn takes_text(kind: &Kind, screen: &[String]) -> bool {
+    *kind == Kind::Codex && noted(screen).is_some()
 }
 
 /// Antigravity CLI. Its title says nothing by default, and the line at the bottom differs
@@ -288,6 +317,24 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(codex("⠹ api", idle), Some(Status::Working));
         assert_eq!(codex("api", approval), Some(Status::Blocked));
         assert_eq!(codex("[!] Action Required | api", idle), Some(Status::Blocked));
+    }
+
+    #[test]
+    fn an_open_dot_speaks_for_codex() {
+        // Put together from the source of Codex 0.180.0, not captured.
+        let room = |note: &str| format!("12:00 dot │ It says Dot · working · or so.\n\n› \n\n  Juniper\n  {note}ctrl+/ to switch · ctrl+c to close");
+        for (note, status) in [("Dot · working · ", Status::Working), ("? for shortcuts · Dot · waiting on you · + react to latest · ", Status::Blocked), ("Dot · idle · ", Status::Idle), ("Dot · failed · ", Status::Idle)] {
+            assert_eq!(codex("Juniper", &room(note)), Some(status), "{note}");
+            assert!(takes_text(&Kind::Codex, &lines(&room(note))), "{note}");
+        }
+        assert_eq!(codex("Juniper", &room("")), Some(Status::Idle), "what is quoted above the input line does not count");
+        assert!(!takes_text(&Kind::Codex, &lines(&room(""))));
+        // Somebody in the background, whatever the Dot does.
+        let asks = format!("  ! Approval needed in Main [default]\n    /subagents to review requests\n\n{}", room("Dot · working · "));
+        assert_eq!(codex("Juniper", &asks), Some(Status::Blocked));
+        // A dialog of Codex itself still wants a choice.
+        assert!(!takes_text(&Kind::Codex, &lines(include_str!("../../tests/screens/codex-permission.txt"))));
+        assert!(!takes_text(&Kind::Other, &lines(&asks)));
     }
 
     #[test]
