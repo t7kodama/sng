@@ -22,7 +22,14 @@ pub struct Listener {
 enum Inner {
     #[cfg(unix)]
     Unix(UnixListener),
-    Tcp(TcpListener, String),
+    Tcp(TcpListener, Tokens),
+}
+
+/// What both sides read from a file of this user, and nobody else can know.
+#[derive(Clone, Default)]
+struct Tokens {
+    client: String,
+    server: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,8 +44,9 @@ const UNIX_FILE: &str = "server.sock";
 const TCP_FILE: &str = "server.addr";
 const LOCK_FILE: &str = "server.lock";
 const TOKEN_LEN: usize = 64;
-/// Time a connection has to present its token.
+/// Time a connection has to present its token, and the server to answer with its own.
 const PATIENCE: Duration = Duration::from_secs(1);
+const ANSWER: Duration = Duration::from_secs(5);
 /// Socket paths are limited to about 104 bytes on macOS and 108 on Linux.
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
@@ -66,14 +74,18 @@ pub fn bind(dir: &Path, kind: Kind) -> io::Result<Listener> {
         }
         Kind::Tcp => {
             let l = TcpListener::bind(("127.0.0.1", 0))?;
-            let mut raw = [0u8; TOKEN_LEN / 2];
-            getrandom::fill(&mut raw).map_err(|e| io::Error::other(e.to_string()))?;
-            let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let tokens = Tokens { client: token()?, server: token()? };
             let file = dir.join(TCP_FILE);
-            write_private(&file, format!("{} {token}", l.local_addr()?).as_bytes())?;
-            Ok(Listener { inner: Inner::Tcp(l, token), file })
+            write_private(&file, format!("{} {} {}", l.local_addr()?, tokens.client, tokens.server).as_bytes())?;
+            Ok(Listener { inner: Inner::Tcp(l, tokens), file })
         }
     }
+}
+
+fn token() -> io::Result<String> {
+    let mut raw = [0u8; TOKEN_LEN / 2];
+    getrandom::fill(&mut raw).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Connects to the server of `dir`, if one is alive.
@@ -84,14 +96,20 @@ pub fn connect(dir: &Path) -> io::Result<Stream> {
     }
     let text = std::fs::read_to_string(dir.join(TCP_FILE))?;
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "malformed server.addr");
-    let (addr, token) = text.trim().split_once(' ').ok_or_else(bad)?;
-    let addr: std::net::SocketAddr = addr.parse().map_err(|_| bad())?;
+    let mut words = text.split_whitespace();
+    let addr: std::net::SocketAddr = words.next().and_then(|a| a.parse().ok()).ok_or_else(bad)?;
+    let token = words.next().ok_or_else(bad)?;
     if !addr.ip().is_loopback() {
         return Err(bad());
     }
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     s.set_nodelay(true)?;
     s.write_all(token.as_bytes())?;
+    // The address may be that of a server that crashed, and the port somebody else's by now.
+    // Servers before 0.2.0 have no token of their own; they have to be told to stop.
+    if let Some(theirs) = words.next() {
+        authenticate(&mut s, theirs, ANSWER)?;
+    }
     Ok(Stream::Tcp(s))
 }
 
@@ -126,8 +144,8 @@ impl Listener {
     pub fn accept(&self) -> io::Result<Incoming> {
         match &self.inner {
             #[cfg(unix)]
-            Inner::Unix(l) => l.accept().map(|(s, _)| Incoming { stream: Stream::Unix(s), token: String::new() }),
-            Inner::Tcp(l, token) => l.accept().map(|(s, _)| Incoming { stream: Stream::Tcp(s), token: token.clone() }),
+            Inner::Unix(l) => l.accept().map(|(s, _)| Incoming { stream: Stream::Unix(s), tokens: Tokens::default() }),
+            Inner::Tcp(l, tokens) => l.accept().map(|(s, _)| Incoming { stream: Stream::Tcp(s), tokens: tokens.clone() }),
         }
     }
 }
@@ -135,7 +153,7 @@ impl Listener {
 /// A connection that has yet to prove that it belongs to this user.
 pub struct Incoming {
     stream: Stream,
-    token: String,
+    tokens: Tokens,
 }
 
 impl Incoming {
@@ -144,7 +162,7 @@ impl Incoming {
         // The directory of a Unix socket has already kept everyone else out.
         #[allow(irrefutable_let_patterns)]
         if let Stream::Tcp(s) = &mut self.stream {
-            if let Err(e) = authenticate(s, &self.token) {
+            if let Err(e) = authenticate(s, &self.tokens.client, PATIENCE).and_then(|_| s.write_all(self.tokens.server.as_bytes())) {
                 self.stream.close();
                 return Err(e);
             }
@@ -173,13 +191,14 @@ impl Drop for Listener {
     }
 }
 
-fn authenticate(s: &mut TcpStream, token: &str) -> io::Result<()> {
+/// Waits for the other side to present `token`.
+fn authenticate(s: &mut TcpStream, token: &str, patience: Duration) -> io::Result<()> {
     s.set_nodelay(true)?;
     let start = std::time::Instant::now();
     let mut got = [0u8; TOKEN_LEN];
     let mut n = 0;
     while n < TOKEN_LEN {
-        let left = PATIENCE.checked_sub(start.elapsed()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
+        let left = patience.checked_sub(start.elapsed()).filter(|d| !d.is_zero()).ok_or(io::ErrorKind::TimedOut)?;
         s.set_read_timeout(Some(left))?;
         match s.read(&mut got[n..])? {
             0 => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -188,7 +207,7 @@ fn authenticate(s: &mut TcpStream, token: &str) -> io::Result<()> {
     }
     s.set_read_timeout(None)?;
     let diff = got.iter().zip(token.as_bytes()).fold(0, |d, (a, b)| d | (a ^ b));
-    if diff == 0 {
+    if diff == 0 && token.len() == TOKEN_LEN {
         Ok(())
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
@@ -290,19 +309,46 @@ mod tests {
         let l = bind(dir.path(), Kind::Tcp).unwrap();
         let file = dir.path().join(TCP_FILE);
         let text = std::fs::read_to_string(&file).unwrap();
-        let (addr, token) = text.trim().split_once(' ').unwrap();
-        let bad: String = token.chars().map(|c| if c == '0' { '1' } else { '0' }).collect();
-        std::fs::write(&file, format!("{addr} {bad}")).unwrap();
-        let mut intruder = connect(dir.path()).unwrap();
+        let words: Vec<&str> = text.split(' ').collect();
+        let bad: String = words[1].chars().map(|c| if c == '0' { '1' } else { '0' }).collect();
+        std::fs::write(&file, format!("{} {bad} {}", words[0], words[2])).unwrap();
+        let server = thread::spawn(move || {
+            assert!(l.accept().unwrap().verify().is_err());
+            let mut s = l.accept().unwrap().verify().unwrap();
+            s.write_all(b"hi").unwrap();
+            l
+        });
+        assert!(connect(dir.path()).is_err(), "the intruder is hung up on");
         std::fs::write(&file, &text).unwrap();
         let mut friend = connect(dir.path()).unwrap();
-        assert!(l.accept().unwrap().verify().is_err());
-        let mut s = l.accept().unwrap().verify().unwrap();
-        s.write_all(b"hi").unwrap();
         let mut b = [0u8; 2];
         friend.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"hi");
-        assert_eq!(intruder.read(&mut b).unwrap_or(0), 0, "the intruder is hung up on");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn whoever_took_the_port_is_not_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let stranger = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(dir.path().join(TCP_FILE), format!("{} {} {}", stranger.local_addr().unwrap(), token().unwrap(), token().unwrap())).unwrap();
+        let t = thread::spawn(move || {
+            let mut s = stranger.accept().unwrap().0;
+            s.write_all(&[b'0'; 2 * TOKEN_LEN]).unwrap();
+            let mut got = Vec::new();
+            let _ = s.read_to_end(&mut got);
+            got.len()
+        });
+        assert!(connect(dir.path()).is_err());
+        assert!(t.join().unwrap() <= TOKEN_LEN, "it is told nothing but the old token");
+    }
+
+    #[test]
+    fn a_server_without_a_token_of_its_own_can_be_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(dir.path().join(TCP_FILE), format!("{} {}", old.local_addr().unwrap(), token().unwrap())).unwrap();
+        connect(dir.path()).unwrap();
     }
 
     #[test]

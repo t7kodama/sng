@@ -396,7 +396,7 @@ fn a_reused_port_does_not_look_like_a_server() {
     let mut child = s.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    std::fs::write(s.path().join("server.addr"), format!("{} {}", foreign.local_addr().unwrap(), "0".repeat(64))).unwrap();
+    std::fs::write(s.path().join("server.addr"), format!("{} {} {}", foreign.local_addr().unwrap(), "0".repeat(64), "1".repeat(64))).unwrap();
     assert!(String::from_utf8(s.cli(&["ls"]).stdout).unwrap().contains("nothing is running"));
     let out = s.cli(&["new", "--", "cat"]);
     assert!(out.status.success(), "{out:?}");
