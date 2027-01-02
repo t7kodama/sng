@@ -96,6 +96,10 @@ struct Slot {
     process_start: Option<u64>,
     agent_start: Option<u64>,
     agent_argv: Vec<String>,
+    /// Whether that agent runs inside something else than shells.
+    wrapped: bool,
+    /// Whether its arguments are to stay out of the record.
+    private: bool,
     /// When it was seen to begin working, lately.
     turns: Vec<u64>,
     /// What hooks last said, for screens that say nothing.
@@ -512,6 +516,8 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         process_start: None,
         agent_start: None,
         agent_argv: Vec::new(),
+        wrapped: false,
+        private: spec.private,
         turns: Vec::new(),
         info,
         pane,
@@ -654,10 +660,13 @@ impl Core {
         let slot = self.slots.get(&id)?;
         let noted = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
         let emu = slot.pane.emulator();
-        let shown = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
-        let asks = noted || shown == Some(Status::Blocked);
+        let text = emu.bottom_text();
+        let asks = noted || detect::detect(&slot.info.kind, emu.title(), &text) == Some(Status::Blocked);
+        // A screen that shows neither work nor an input line may be a dialog we do not know. The
+        // title does not tell.
+        let free = !asks && matches!(detect::detect(&slot.info.kind, "", &text), Some(Status::Idle | Status::Working));
         drop(emu);
-        (!asks && slot.info.kind != Kind::Other && slot.info.exit_code.is_none()).then_some(slot)
+        (free && slot.info.exit_code.is_none()).then_some(slot)
     }
 
     fn see_tab(&mut self, tab: TabId) {
@@ -1042,6 +1051,7 @@ impl Core {
         (slot.info.cpu, slot.info.mem) = (u.cpu, u.mem);
         slot.process_start = u.started;
         slot.agent_start = u.agent.as_ref().map(|a| a.1);
+        slot.wrapped = u.wrapped;
         let agent_argv = u.agent.map(|a| a.0).unwrap_or_default();
         slot.agent_argv = agent_argv.clone();
         if let Some(cwd) = u.cwd.filter(|c| !c.as_os_str().is_empty()) {
@@ -1061,6 +1071,10 @@ impl Core {
             Kind::Agy => resume::conversation("agy", &agent_argv),
             Kind::Other => Conversation::None,
         };
+        // It may be anything that calls itself an agent, and this will be an argument of a real one.
+        if matches!(&slot.talk, Conversation::Known(id) if !resume::uuid(id)) {
+            slot.talk = Conversation::Unsure;
+        }
         slot.hinted = None;
         slot.info.tool = None;
         slot.info.subagents.clear();

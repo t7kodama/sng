@@ -523,7 +523,7 @@ impl Launcher {
             return Outcome::Stay;
         }
         self.launched = (!secret).then(|| Entry { argv: argv.clone(), dir: dir.clone() });
-        Outcome::Do(ClientMsg::Spawn(SpawnSpec { argv, cwd: Some(dir), name: None, split: self.split, env: crate::cli::environment() }))
+        Outcome::Do(ClientMsg::Spawn(SpawnSpec { argv, cwd: Some(dir), name: None, split: self.split, env: crate::cli::environment(), private: secret }))
     }
 
     fn click(&mut self, x: u16, y: u16) -> Outcome {
@@ -1016,7 +1016,9 @@ mod tests {
             (0..4).for_each(|_| drop(press(&mut d, KeyCode::Down)));
             assert!(d.launched().is_none());
             typed.chars().for_each(|c| drop(press(&mut d, KeyCode::Char(c))));
-            assert_eq!(spec(press(&mut d, KeyCode::Enter)).argv, ["deploy", "--key", "1"]);
+            let spec = spec(press(&mut d, KeyCode::Enter));
+            assert_eq!(spec.argv, ["deploy", "--key", "1"]);
+            assert_eq!(spec.private, !kept, "{typed:?}");
             assert_eq!(d.launched().is_some(), kept, "{typed:?}");
         }
     }

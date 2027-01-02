@@ -35,6 +35,8 @@ enum Msg {
     Input(Input),
     /// So many characters follow that an input method has delivered at once.
     Commit(usize),
+    /// The next key is one of several that came faster than anyone types, and maybe not the first.
+    Burst { goes_on: bool },
     Server(ServerMsg),
     Gone,
     /// Someone asked the program to end.
@@ -44,6 +46,8 @@ enum Msg {
     Written(Duration),
 }
 
+/// Keys closer together than this are a paste. A key held down repeats every 33 ms at most.
+const BURST: Duration = Duration::from_millis(20);
 /// How long the prefix may wait before we show what could follow it.
 const HINT: Duration = Duration::from_millis(700);
 const TOAST: Duration = Duration::from_secs(5);
@@ -120,6 +124,10 @@ struct App {
     other: Buffer,
     dialog: Option<Dialog>,
     prefixed: Option<Instant>,
+    /// Whether the next key is part of a burst, and goes on with it, and whether the last letter
+    /// went to the top screen: the rest of its burst is no answer to what it opened.
+    burst: Option<bool>,
+    commanded: bool,
     toast: Option<(String, theme::Rgb, Instant)>,
     window_focused: bool,
     /// Open the next pane that gets spawned.
@@ -204,6 +212,8 @@ pub fn run(config: Config) -> Result<()> {
         other: Buffer::new(0, 0),
         dialog: None,
         prefixed: None,
+        burst: None,
+        commanded: false,
         toast: None,
         window_focused: true,
         open_spawned: false,
@@ -258,7 +268,9 @@ fn writer(done: Sender<Msg>) -> SyncSender<Vec<u8>> {
 
 fn read_input(tx: Sender<Msg>) {
     let zero = Duration::ZERO;
+    let mut typed: Option<Instant> = None;
     while let Ok(first) = event::read() {
+        let now = Instant::now();
         let mut batch = vec![first];
         // On Windows a paste comes as keys, with small gaps; get all of it.
         let gap = |n: usize| if cfg!(windows) && n > 8 { Duration::from_millis(25) } else { zero };
@@ -275,7 +287,20 @@ fn read_input(tx: Sender<Msg>) {
         if chars > 0 && tx.send(Msg::Commit(chars)).is_err() {
             return;
         }
+        // Elsewhere a paste says what it is.
+        let typing = if cfg!(windows) { letters(&batch) } else { 0 };
+        let mut goes_on = typed.is_some_and(|t| now.duration_since(t) < BURST);
+        let burst = typing > 1 || (typing == 1 && goes_on);
+        if typing > 0 {
+            typed = Some(Instant::now());
+        }
         for e in batch {
+            if burst && letters(std::slice::from_ref(&e)) > 0 {
+                if tx.send(Msg::Burst { goes_on }).is_err() {
+                    return;
+                }
+                goes_on = true;
+            }
             if tx.send(Msg::Input(e)).is_err() {
                 return;
             }
@@ -291,10 +316,9 @@ fn altgr(i: Input) -> Input {
     }
 }
 
-/// The Windows console delivers a paste as a burst of key presses. Typed one by one, the
-/// line breaks in it would each submit a prompt, so turn such a burst back into a paste.
-fn gather_paste(batch: Vec<Input>) -> Vec<Input> {
-    let text = |e: &Input| match e {
+/// The character a key stands for in a text.
+fn letter(e: &Input) -> Option<char> {
+    match e {
         Input::Key(k) if k.modifiers.difference(KeyModifiers::SHIFT).is_empty() => match k.code {
             KeyCode::Char(c) => Some(c),
             KeyCode::Enter => Some('\n'),
@@ -302,14 +326,35 @@ fn gather_paste(batch: Vec<Input>) -> Vec<Input> {
             _ => None,
         },
         _ => None,
-    };
-    let pressed = |e: &Input| !matches!(e, Input::Key(k) if k.kind == KeyEventKind::Release);
-    let presses: Vec<&Input> = batch.iter().filter(|e| pressed(e)).collect();
-    let chars: Option<String> = presses.iter().map(|e| text(e)).collect();
-    match chars {
-        Some(s) if s.chars().count() >= 6 && s.trim_end().contains('\n') => vec![Input::Paste(s)],
-        _ => batch,
     }
+}
+
+/// How many letters were typed; a paste is never just one.
+fn letters(batch: &[Input]) -> usize {
+    batch.iter().map(|e| if matches!(e, Input::Paste(_)) { 2 } else { (pressed(e) && letter(e).is_some()) as usize }).sum()
+}
+
+fn pressed(e: &Input) -> bool {
+    !matches!(e, Input::Key(k) if k.kind == KeyEventKind::Release)
+}
+
+/// The Windows console delivers a paste as a burst of key presses. Typed one by one, the
+/// line breaks in it would each submit a prompt, so turn such a burst back into a paste.
+fn gather_paste(batch: Vec<Input>) -> Vec<Input> {
+    // Control characters in it arrive as other keys: a line feed as Ctrl+J, an escape as Esc, or
+    // as Alt with what follows, or as an arrow. None of them, nor a move of the mouse, may turn
+    // the lines around it into prompts.
+    let text = |e: &Input| match e {
+        Input::Key(k) if k.code == KeyCode::Char('j') && k.modifiers == KeyModifiers::CONTROL => Some('\n'),
+        Input::Key(k) => letter(&Input::Key(KeyEvent::new(k.code, k.modifiers.difference(KeyModifiers::ALT)))),
+        _ => None,
+    };
+    let s: String = batch.iter().filter(|e| pressed(e)).filter_map(text).collect();
+    if s.chars().count() < 6 || !s.trim_end().contains('\n') {
+        return batch;
+    }
+    let others = batch.into_iter().filter(|e| !matches!(e, Input::Key(_)));
+    std::iter::once(Input::Paste(s)).chain(others).collect()
 }
 
 /// Set once the terminal is back in its old state; nothing may be painted after that.
@@ -655,6 +700,7 @@ impl App {
             Msg::Gone => self.quit = Some(tr("lost the server", "サーバーとの接続が切れました").into()),
             Msg::Server(m) => self.server(m)?,
             Msg::Input(i) => self.input(i)?,
+            Msg::Burst { goes_on } => self.burst = Some(goes_on),
             Msg::Commit(n) => {
                 if self.dialog.is_none() && self.held.is_none() && (self.prefixed.is_none() || n > 1) && !self.flow.commit(Instant::now(), n, &self.world) {
                     self.ignored();
@@ -1110,6 +1156,15 @@ impl App {
 
     fn input(&mut self, i: Input) -> Result<()> {
         let now = Instant::now();
+        // On the top screen a letter is a command, so a text pasted there must not get through.
+        if letters(std::slice::from_ref(&i)) > 0 {
+            let (top, burst) = (self.term.is_none() && self.dialog.is_none(), self.burst.take());
+            let rest = burst == Some(true) && self.commanded;
+            self.commanded = top || rest;
+            if rest || (top && burst.is_some()) {
+                return Ok(());
+            }
+        }
         let key = match &i {
             Input::Key(k) if k.kind != KeyEventKind::Release => Some(Key::of(k)),
             Input::Paste(text) => Some(Key::Text(text.chars().count())),
@@ -1506,8 +1561,30 @@ mod tests {
         for s in ["a", "ls\n", "quick brown\n", "x\ny"] {
             assert_eq!(gather_paste(keys(s)), keys(s), "{s:?}");
         }
-        let mut with_arrow = keys("one\ntwo\n");
+        let mut with_arrow = keys("ls\n");
         with_arrow.push(Input::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
         assert_eq!(gather_paste(with_arrow.clone()), with_arrow);
+        assert_eq!((letters(&keys("a")), letters(&with_arrow)), (1, 3));
+        assert!(letters(&[Input::Paste("x".into())]) > 1, "never a single letter");
+    }
+
+    #[test]
+    fn a_paste_stays_one_whatever_is_in_it() {
+        let key = |code, m| Input::Key(KeyEvent::new(code, m));
+        let moved = Input::Mouse(MouseEvent { kind: MouseEventKind::Moved, column: 1, row: 1, modifiers: KeyModifiers::NONE });
+        for odd in [key(KeyCode::Char('c'), KeyModifiers::CONTROL), key(KeyCode::Esc, KeyModifiers::NONE), key(KeyCode::Backspace, KeyModifiers::NONE), key(KeyCode::Up, KeyModifiers::NONE)] {
+            let mut batch = keys("one\ntwo");
+            batch.insert(3, odd);
+            assert_eq!(gather_paste(batch), [Input::Paste("one\ntwo".into())]);
+        }
+        let mut batch = keys("one\ntwo");
+        batch.insert(5, moved.clone());
+        assert_eq!(gather_paste(batch), [Input::Paste("one\ntwo".into()), moved]);
+        let mut batch = keys("onetwo");
+        batch.insert(3, key(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(gather_paste(batch), [Input::Paste("one\ntwo".into())], "a line feed is a line break");
+        let mut batch = keys("onetwo");
+        batch.insert(3, key(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(gather_paste(batch), [Input::Paste("one\ntwo".into())], "so is one after an escape");
     }
 }

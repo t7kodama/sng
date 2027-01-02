@@ -1,0 +1,32 @@
+name: release
+# A tag `v*` on main makes a draft release out of the files that ci built, tested and signed for that commit.
+# Nothing is built or run here: this job may write to the repository. A person checks the draft and publishes it.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read # the files of ci
+      attestations: read # their signatures
+      contents: write # the draft
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          version=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$GH_REPO/contents/Cargo.toml?ref=$GITHUB_SHA" | sed -n 's/^version = "\(.*\)"$/\1/p')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+          run=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          [ -n "$run" ] || { echo "::error::ci has not succeeded on main for $GITHUB_SHA"; exit 1; }
+          gh run download "$run" --pattern 'release-*' --dir files
+          sha256sum files/*/*
+          for file in files/*/*; do
+            gh attestation verify "$file" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/ci.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "sng $GITHUB_REF_NAME" --generate-notes files/*/*

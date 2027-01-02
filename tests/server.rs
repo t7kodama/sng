@@ -396,7 +396,7 @@ fn a_reused_port_does_not_look_like_a_server() {
     let mut child = s.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    std::fs::write(s.path().join("server.addr"), format!("{} {}", foreign.local_addr().unwrap(), "0".repeat(64))).unwrap();
+    std::fs::write(s.path().join("server.addr"), format!("{} {} {}", foreign.local_addr().unwrap(), "0".repeat(64), "1".repeat(64))).unwrap();
     assert!(String::from_utf8(s.cli(&["ls"]).stdout).unwrap().contains("nothing is running"));
     let out = s.cli(&["new", "--", "cat"]);
     assert!(out.status.success(), "{out:?}");
@@ -421,7 +421,7 @@ fn finisher(s: &Server) -> std::path::PathBuf {
         r#"busy() { printf '\033]0;\342\240\202 job\007'; }
 rest() { printf '\033]0;\342\234\263 job\007'; }
 fire() { printf '%s' "$1" | "$SNG_BIN" hook; }
-printf '\033[?2004h'; rest
+printf '\033[?2004h────────────\n❯ \n────────────\n'; rest
 while read x; do
   busy; sleep 0.3
   case "$x" in

@@ -336,6 +336,7 @@ fn assert_restored(t: &Terminal) {
     assert!(v.cursor.visible);
 }
 
+#[cfg(debug_assertions)] // only then can a crash be injected
 #[test]
 fn a_crash_gives_the_terminal_back() {
     let s = Server::with(&[("SNG_TEST_PANIC", "1")], QUIET);

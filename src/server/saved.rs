@@ -45,6 +45,10 @@ pub struct Pane {
     pub process: Option<(u32, u64)>,
     #[serde(default)]
     pub tries: u8,
+    /// An agent was started inside the command of this pane, mostly a shell. Without `agent`, it
+    /// ran in something like a sandbox, and is not started without.
+    #[serde(default)]
+    pub inside: bool,
 }
 
 /// How things stood when it ended.
@@ -140,6 +144,7 @@ mod tests {
             left: Left::Asking("Bash: ls".into()),
             process: Some((1, 2)),
             tries: 0,
+            inside: false,
         };
         let mut root = Node::Leaf(1);
         root.split(1, 2, crate::layout::Dir::Down);
@@ -172,7 +177,7 @@ mod tests {
             root: Node::Leaf(id),
             focus: id,
             zoom: None,
-            panes: vec![Pane { id, name: None, cwd: cwd.into(), agent: Some(agent.into()), argv: vec![], talk: Conversation::Unsure, left: Left::Quiet, process: None, tries: 0 }],
+            panes: vec![Pane { id, name: None, cwd: cwd.into(), agent: Some(agent.into()), argv: vec![], talk: Conversation::Unsure, left: Left::Quiet, process: None, tries: 0, inside: false }],
         };
         let all = [tab(1, "claude", "/p"), tab(2, "claude", "/p"), tab(3, "claude", "/q"), tab(4, "codex", "/p")];
         assert_eq!(all.iter().map(|t| Tab::crowded(&all, &t.panes[0])).collect::<Vec<_>>(), [true, true, false, false]);

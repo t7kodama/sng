@@ -93,7 +93,11 @@ impl Core {
 
 impl Slot {
     fn record(&self) -> Option<saved::Pane> {
+        let named = procs::kind_of_command(&self.info.argv).is_some();
+        let found = self.info.kind != Kind::Other && !named;
+        let wrapped = found && (self.wrapped || !self.info.argv.first().is_some_and(|p| procs::is_shell(p)));
         let agent = match self.info.kind {
+            _ if wrapped => resume::other_agent(&self.info.argv),
             Kind::Claude => Some("claude".to_string()),
             Kind::Codex => Some("codex".to_string()),
             Kind::Agy => Some("agy".to_string()),
@@ -103,8 +107,12 @@ impl Slot {
         if self.info.exit_code.is_some() && agent.is_none() {
             return None;
         }
-        let own = procs::kind_of_command(&self.info.argv).is_some() || self.info.kind == Kind::Other;
-        let argv = agent.as_ref().map(|a| if own { resume::essence(a, &self.info.argv) } else { resume::essence(a, &self.agent_argv) }).unwrap_or_default();
+        let own = !found || wrapped;
+        let argv = agent.as_ref().map(|a| match own {
+            true if self.private => resume::without_secrets(a, &self.info.argv),
+            true => resume::essence(a, &self.info.argv),
+            false => resume::found(a, &self.agent_argv),
+        });
         let gist = self.info.gist.clone();
         let left = match self.tracker.status() {
             _ if agent.is_none() => Left::Quiet,
@@ -117,9 +125,10 @@ impl Slot {
             id: self.info.id,
             name: (!self.auto_name).then(|| self.info.name.clone()),
             cwd: if own && agent.is_some() { self.launch.cwd.clone() } else { PathBuf::from(&self.info.cwd) },
+            inside: !own || (wrapped && agent.is_none()),
             agent,
-            argv,
-            talk: self.talk.clone(),
+            argv: argv.unwrap_or_default(),
+            talk: if wrapped { Conversation::None } else { self.talk.clone() },
             left,
             process: self.pane.pid().zip(self.process_start),
             tries: 0,
@@ -182,18 +191,23 @@ fn revive(shared: &Arc<Shared>, tab: &Tab, all: &[Tab], trouble: &mut Vec<String
     let mut left_out = Vec::new();
     for id in tab.root.panes() {
         let Some(p) = tab.panes.iter().find(|p| p.id == id) else { continue };
+        let who = || {
+            p.name.clone().unwrap_or_else(|| {
+                let folder = p.cwd.file_name().unwrap_or(p.cwd.as_os_str()).to_string_lossy();
+                format!("{}:{folder}", p.agent.as_deref().unwrap_or("shell"))
+            })
+        };
         match start_again(shared, p, all, place.map(|x| x.0)) {
-            Ok((pane, t)) => {
+            Ok((pane, t, note)) => {
                 new.insert(id, pane);
                 place.get_or_insert((pane, t));
                 shared.core.lock().building = Some(t);
+                if let Some(note) = note {
+                    trouble.push(format!("{} ({note})", who()));
+                }
             }
             Err(e) => {
-                let who = p.name.clone().unwrap_or_else(|| {
-                    let folder = p.cwd.file_name().unwrap_or(p.cwd.as_os_str()).to_string_lossy();
-                    format!("{}:{folder}", p.agent.as_deref().unwrap_or("shell"))
-                });
-                trouble.push(format!("{who} ({e:#})"));
+                trouble.push(format!("{} ({e:#})", who()));
                 left_out.push(saved::Pane { tries: p.tries + 1, ..p.clone() });
             }
         }
@@ -215,25 +229,35 @@ fn revive(shared: &Arc<Shared>, tab: &Tab, all: &[Tab], trouble: &mut Vec<String
     Some(Tab { root, focus: tab.focus, zoom: None, panes: left_out })
 }
 
-fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Option<PaneId>) -> Result<(PaneId, TabId)> {
+/// Returns the new pane, and what to say when it has a shell in place of the agent.
+fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Option<PaneId>) -> Result<(PaneId, TabId, Option<String>)> {
     if !p.cwd.is_dir() {
         bail!("{}: {}", tr("its folder is gone", "フォルダがありません"), p.cwd.display());
     }
     let argv = match &p.agent {
         Some(agent) => {
+            let Some(argv) = resume::checked(agent, &p.argv) else { bail!("{}", tr("not an agent", "エージェントではありません")) };
             await_leave(p, agent)?;
             thread::sleep(SPACING);
-            resume::revive(agent, &p.argv, &p.talk, !Tab::crowded(all, p))
+            resume::revive(agent, &argv, &p.talk, !Tab::crowded(all, p))
         }
         None => Vec::new(),
     };
-    let spec = SpawnSpec { argv, cwd: Some(p.cwd.clone()), name: p.name.clone(), split: beside.map(|b| (b, Dir::Right)), env: environment() };
+    let mut note = (p.inside && p.agent.is_none()).then(|| tr("its agent ran inside another command; start it yourself", "エージェントが別のコマンドの中で動いていたので、自分で起動してください").to_string());
+    let spec = SpawnSpec { argv, cwd: Some(p.cwd.clone()), name: p.name.clone(), split: beside.map(|b| (b, Dir::Right)), env: environment(), private: false };
     let mut core = shared.core.lock();
     if core.stopping {
         bail!("stopping");
     }
-    let (pane, tab) = spawn(shared, &mut core, spec)?;
-    if let Some(slot) = core.slots.get_mut(&pane).filter(|_| p.agent.is_some()) {
+    let (pane, tab) = match spawn(shared, &mut core, spec.clone()) {
+        // A shell may know commands that are not in our PATH, such as an alias.
+        Err(e) if p.inside && p.agent.is_some() => {
+            note = Some(format!("{e:#}"));
+            spawn(shared, &mut core, SpawnSpec { argv: Vec::new(), ..spec })?
+        }
+        started => started?,
+    };
+    if let Some(slot) = core.slots.get_mut(&pane).filter(|_| p.agent.is_some() && note.is_none()) {
         slot.talk = p.talk.clone();
         // Put those in line who were cut off, or have an answer nobody has read.
         let gist = match &p.left {
@@ -247,7 +271,7 @@ fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Optio
             slot.tracker.set(Status::Done, Instant::now());
         }
     }
-    Ok((pane, tab))
+    Ok((pane, tab, note))
 }
 
 /// The same conversation must not go on in two places. Waits a little for an agent from
@@ -309,7 +333,10 @@ pub fn from_state(state: &State) -> Saved {
     let tabs = state.tabs.iter().filter_map(|t| {
         let of = |id: PaneId| state.panes.iter().find(|p| p.id == id && p.exit_code.is_none());
         let panes: Vec<saved::Pane> = t.root.panes().into_iter().filter_map(of).map(|p| {
+            let found = p.kind != Kind::Other && procs::kind_of_command(&p.argv).is_none();
+            let wrapped = found && !p.argv.first().is_some_and(|p| procs::is_shell(p));
             let agent = match p.kind {
+                _ if wrapped => None,
                 Kind::Claude => Some("claude".to_string()),
                 Kind::Codex => Some("codex".to_string()),
                 Kind::Agy => Some("agy".to_string()),
@@ -320,7 +347,7 @@ pub fn from_state(state: &State) -> Saved {
                 t => t,
             });
             let argv = agent.as_ref().map(|a| resume::essence(a, &p.argv)).unwrap_or_default();
-            saved::Pane { id: p.id, name: Some(p.name.clone()), cwd: PathBuf::from(&p.cwd), agent, argv, talk, left: Left::Quiet, process: None, tries: 0 }
+            saved::Pane { id: p.id, name: Some(p.name.clone()), cwd: PathBuf::from(&p.cwd), agent, argv, talk, left: Left::Quiet, process: None, tries: 0, inside: found }
         }).collect();
         let root = prune(&t.root, &|id| panes.iter().any(|p| p.id == id))?;
         Some(Tab { root, ..Tab::new(t, panes) })

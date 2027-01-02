@@ -53,6 +53,14 @@ impl Terminal {
     }
 
     pub fn keys(&self, s: &str) {
+        if cfg!(windows) {
+            std::thread::sleep(Duration::from_millis(40)); // what comes faster counts as a paste
+        }
+        self.paste(s);
+    }
+
+    /// The same without a pause, as the console does it with a paste.
+    pub fn paste(&self, s: &str) {
         self.pane.write(s.as_bytes());
     }
 

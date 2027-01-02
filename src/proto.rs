@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// Bumped on every incompatible change; client and server must match exactly.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// No legitimate message comes near this; anything larger is a broken peer.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -211,6 +211,8 @@ pub struct SpawnSpec {
     pub split: Option<(PaneId, Dir)>,
     /// The environment of whoever asked, so agents see the PATH and keys of that shell.
     pub env: Vec<(String, String)>,
+    /// Keep the arguments out of the record on the disk.
+    pub private: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
