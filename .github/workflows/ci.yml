@@ -3,6 +3,7 @@ name: ci
 # That also builds the programs for them.
 on:
   push:
+    branches: ['**'] # not tags: a release takes the files that were built on main
   pull_request:
   workflow_dispatch:
 
@@ -13,27 +14,43 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo clippy --all-targets --workspace -- -D warnings
+      - run: cargo clippy --locked --all-targets --workspace -- -D warnings
+
+  # Known problems of the crates in Cargo.lock. Not required for a merge, but a release needs all of ci.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo install --locked cargo-audit@0.23.0
+      - run: cargo audit --deny unsound --deny yanked
 
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - { os: ubuntu-latest, name: linux-x64, target: x86_64-unknown-linux-musl, program: target/x86_64-unknown-linux-musl/release/sng }
+          - { os: macos-latest, name: macos-arm64, target: aarch64-apple-darwin, program: target/release/sng }
+          - { os: windows-latest, name: windows-x64, target: x86_64-pc-windows-msvc, program: target/release/sng.exe }
+    name: test (${{ matrix.os }}) # main requires these names
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo build --workspace
+      - run: cargo build --locked --workspace
       - run: cargo test --no-fail-fast
         env:
           SNG_ACTOR: ${{ github.workspace }}/target/debug/actor.exe # for the test of FLOW on Windows
       - run: cargo build --release --workspace
         if: always()
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: sng-${{ runner.os }}-${{ runner.arch }}
@@ -41,13 +58,43 @@ jobs:
             target/release/sng
             target/release/sng.exe
             target/release/actor.exe
+      # Linked statically, one program runs on any Linux, however old its C library.
+      - if: runner.os == 'Linux'
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo test --release --no-fail-fast --target ${{ matrix.target }}
+      - run: bash .github/package.sh ${{ matrix.program }} ${{ matrix.target }} sng-${{ matrix.name }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.name }}
+          path: target/dist/sng-*
+          if-no-files-found: error
 
   # The console of this one crashes like that of Windows 10 when its window changes size.
   resize:
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo build
+      - run: cargo build --locked
       - run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github/resize.ps1
+
+  # Signs the files for a release. The jobs above run the code of every crate, so they cannot sign.
+  attest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, audit, test, resize]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # the certificate of the signature
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: files
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: files/*

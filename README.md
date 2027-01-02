@@ -19,12 +19,29 @@ On the top screen, everything your agents write falls into a black hole. Click a
 
 ## Install
 
-You need Rust 1.89 or later, and the agents you want to run, such as [Claude Code](https://claude.com/claude-code), [Codex](https://github.com/openai/codex) or [Antigravity CLI](https://antigravity.google/docs/overview/?tab=cli).
+Download the file for your system from the [latest release](https://github.com/t7kodama/sng/releases/latest), unpack it, and put `sng` (`sng.exe` on Windows) in a folder on your PATH.
+
+| System | File |
+|---|---|
+| Linux (x64) | `sng-linux-x64.tar.gz` |
+| macOS (Apple silicon) | `sng-macos-arm64.tar.gz` |
+| Windows (x64) | `sng-windows-x64.zip` |
+
+With the [GitHub CLI](https://cli.github.com) you can check that a file is the one that was released:
+
+```sh
+gh release verify-asset sng-linux-x64.tar.gz -R t7kodama/sng
+```
+
+The programs carry no certificate of Apple or Microsoft, so your system may warn you the first time. If macOS refuses to start it, check the file as above, then run `xattr -d com.apple.quarantine sng`.
+
+On other systems, build it with Rust 1.89 or later:
 
 ```sh
 cargo install --locked --git https://github.com/t7kodama/sng sng
-sng
 ```
+
+Install the agents you want to run separately, such as [Claude Code](https://claude.com/claude-code), [Codex](https://github.com/openai/codex) or [Antigravity CLI](https://antigravity.google/docs/overview/?tab=cli). Then run `sng`.
 
 Press `n` on the top screen, and choose an agent and a folder. What you started last is chosen already, and `ctrl+r` lists what came before it.
 

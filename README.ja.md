@@ -19,12 +19,29 @@
 
 ## インストール
 
-Rust 1.89 以降と、動かしたいエージェント（Claude Code、Codex、Antigravity CLI など）が必要です。
+[最新の Release](https://github.com/t7kodama/sng/releases/latest) から OS に合うファイルをダウンロードして展開し、中の `sng`（Windows では `sng.exe`）を PATH の通ったフォルダに置きます。
+
+| OS | ファイル |
+|---|---|
+| Linux（x64） | `sng-linux-x64.tar.gz` |
+| macOS（Apple シリコン） | `sng-macos-arm64.tar.gz` |
+| Windows（x64） | `sng-windows-x64.zip` |
+
+ダウンロードしたファイルが公開時のままかどうかは、[GitHub CLI](https://cli.github.com) で確かめられます。
+
+```sh
+gh release verify-asset sng-linux-x64.tar.gz -R t7kodama/sng
+```
+
+実行ファイルに Apple や Microsoft の証明書による署名はないので、初回の起動時に OS の警告が出ることがあります。macOS で起動できないときは、上の方法でファイルを確かめてから `xattr -d com.apple.quarantine sng` を実行してください。
+
+表にない環境では、Rust 1.89 以降を使ってビルドします。
 
 ```sh
 cargo install --locked --git https://github.com/t7kodama/sng sng
-sng
 ```
+
+動かしたいエージェント（Claude Code、Codex、Antigravity CLI など）は、別にインストールしておきます。準備ができたら `sng` を実行します。
 
 トップ画面で `n` を押し、起動したいエージェントとフォルダを選びます。最初から前回の内容が選ばれています。それより前のものは `ctrl+r` の起動履歴から選べます。
 
