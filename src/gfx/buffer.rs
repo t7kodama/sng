@@ -333,7 +333,7 @@ impl Painter {
         let (start, mut at, mut pushed) = (x, None, 0);
         let mut x = x;
         while (x as usize) < end {
-            let sign = ambiguous(next.get(x, y).ch) as u16;
+            let sign = may_grow(next.get(x, y)) as u16;
             pushed += sign;
             let beyond = x + next.is_wide(x, y) as u16 + pushed >= next.w;
             if x == start || beyond {
@@ -438,12 +438,12 @@ fn same(a: &Cell, b: &Cell, tolerance: u8) -> bool {
     a.ch == b.ch && a.attrs == b.attrs && a.extra == b.extra && near(a.bg, b.bg) && (a.ch == ' ' && a.attrs == 0 || near(a.fg, b.fg))
 }
 
-/// The text from a sign on, up to a line, or to a gap with room for the columns its signs might
-/// add: where it ends, where what follows starts, and how far it might reach.
+/// The text from a sign on, up to a line, or to a gap with room for the columns it might gain:
+/// where it ends, where what follows starts, and how far it might reach.
 fn run(cells: &[Cell], x: usize) -> (usize, usize, usize) {
     let (mut end, mut reach) = (x, x);
     loop {
-        reach = cells.len().min(reach + 1 + ambiguous(cells[end].ch) as usize);
+        reach = cells.len().min(reach + 1 + may_grow(&cells[end]) as usize);
         end += 1;
         if cells[end..reach].iter().all(|c| c.ch == ' ') {
             return (end, reach, reach);
@@ -463,6 +463,11 @@ fn ambiguous(ch: char) -> bool {
         '\u{391}'..='\u{3C9}' | '\u{401}'..='\u{451}' => true,
         _ => ch.width() == Some(1) && ch.width_cjk() == Some(2),
     }
+}
+
+/// Whether some terminals give it a column more than we do.
+fn may_grow(c: &Cell) -> bool {
+    ambiguous(c.ch) || width_varies(c)
 }
 
 fn width_varies(c: &Cell) -> bool {
@@ -557,10 +562,15 @@ mod tests {
         }
     }
 
-    /// What a console shows that gives signs two columns, as those with a Japanese font do.
-    fn show_wide(o: &mut Outer, b: &Buffer) -> Vec<Vec<Cell>> {
+    /// Consoles with a Japanese font give these two columns...
+    const SIGNS: &[char] = &['●', '↑', '↓', '→', '…', '—', 'Д', 'а', '★'];
+    /// ...and some terminals these.
+    const EMOJI: &[char] = &['✓', '❤'];
+
+    /// What is shown where these characters take two columns.
+    fn show_wide(o: &mut Outer, b: &Buffer, wide: &[char]) -> Vec<Vec<Cell>> {
         let bytes = String::from_utf8(o.1.present(b, None, 0)).unwrap();
-        o.0.feed(bytes.replace(['●', '↑', '↓', '→', '…', '—', 'Д', 'а', '★'], "国").as_bytes());
+        o.0.feed(bytes.replace(wide, "国").as_bytes());
         o.0.view().lines.clone()
     }
 
@@ -571,7 +581,7 @@ mod tests {
         let mut b = Buffer::new(40, 10);
         for round in 0..300 {
             scribble(&mut b, &mut rng);
-            let (after_edits, afresh) = (show_wide(&mut o, &b), show_wide(&mut Outer::new(40, 10), &b));
+            let (after_edits, afresh) = (show_wide(&mut o, &b, SIGNS), show_wide(&mut Outer::new(40, 10), &b, SIGNS));
             for (y, (a, b)) in after_edits.iter().zip(&afresh).enumerate() {
                 let chars = |r: &[Cell]| r.iter().map(|c| (c.ch, c.fg, c.bg)).collect::<Vec<_>>();
                 assert_eq!(chars(a), chars(b), "round {round}, row {y}");
@@ -597,11 +607,19 @@ mod tests {
         b.text(0, 5, "●e\u{301}b  ok", RED);
         b.text(0, 6, "★ab  ok", RED);
         b.text(0, 7, "→✓❤\u{fe0f}b   ok", RED);
-        let rows = show_wide(&mut Outer::new(24, 8), &b);
+        let rows = show_wide(&mut Outer::new(24, 8), &b, SIGNS);
         let text = |r: &[Cell]| r.iter().map(|c| c.ch).filter(|c| *c != '\0').collect::<String>().trim_end().to_string();
         assert_eq!([0, 1, 2, 3].map(|y| text(&rows[y])), ["国ann  設定国保存ok", "国3/10 a国", "国国国 を  ok", "国国国  ok"]);
         assert!(rows[4].get(23).is_none_or(|c| c.ch == ' '), "pushed beyond its end");
         assert_eq!([5, 6, 7].map(|y| text(&rows[y])), ["国eb ok", "国ab ok", "国✓❤b  ok"]);
+        // The other way round, and next to what has been there before.
+        for (after, shown) in [("→❤b   ok", "→国b  ok......"), ("→❤✓bcd   ok  ", "→国国bcd ok  .")] {
+            let (mut o, mut b) = (Outer::new(14, 1), Buffer::new(14, 1));
+            b.text(0, 0, "..............", RED);
+            show_wide(&mut o, &b, EMOJI);
+            b.text(0, 0, after, RED);
+            assert_eq!(text(&show_wide(&mut o, &b, EMOJI)[0]), shown);
+        }
     }
 
     #[test]
@@ -611,7 +629,7 @@ mod tests {
         b.text(0, 0, "top", RED);
         for text in ["→→→", "x→→", "  →"] {
             b.text(5, 2, text, RED);
-            assert_eq!(show_wide(&mut o, &b)[0].iter().map(|c| c.ch).collect::<String>().trim_end(), "top", "{text}");
+            assert_eq!(show_wide(&mut o, &b, SIGNS)[0].iter().map(|c| c.ch).collect::<String>().trim_end(), "top", "{text}");
         }
     }
 

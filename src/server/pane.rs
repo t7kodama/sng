@@ -67,8 +67,9 @@ fn runnable(path: &std::ffi::OsStr, program: &str) -> Option<PathBuf> {
     if program.contains(['/', '\\']) {
         return None;
     }
-    // shortcut: cmd.exe reads the arguments of a batch file once more, so `%` and `"` in them
-    // can change; quote for it if an agent is ever started with such.
+    // shortcut: cmd.exe reads the arguments of a batch file once more. As on its own command line,
+    // `%OS%` is replaced, and `&` starts another command unless the argument has a blank and no
+    // `"`; escape them if an agent is ever started with such. portable-pty offers no way to.
     std::env::split_paths(path).flat_map(|dir| ["exe", "com", "cmd", "bat"].map(|e| dir.join(format!("{program}.{e}")))).find(|f| f.is_file())
 }
 
