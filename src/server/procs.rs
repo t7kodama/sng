@@ -199,8 +199,8 @@ mod tests {
     fn a_process_that_becomes_an_agent_is_noticed() {
         let dir = tempfile::tempdir().unwrap();
         let agent = dir.path().join("claude");
-        std::os::unix::fs::symlink("/bin/sleep", &agent).unwrap();
-        let mut child = std::process::Command::new("sh").args(["-c", "sleep 1; exec \"$0\" 20"]).arg(&agent).spawn().unwrap();
+        std::fs::write(&agent, "read x").unwrap();
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 1; exec sh \"$0\""]).arg(&agent).stdin(std::process::Stdio::piped()).spawn().unwrap();
         let mut s = Scanner::default();
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(s.scan(&[(1, child.id())])[&1].kind, None);
