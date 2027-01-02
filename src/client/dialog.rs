@@ -345,7 +345,7 @@ impl Dialog {
                 let r = panel(b, width(text).max(24) as u16 + 6, 6, tr("CONFIRM", "確認"), theme::RED);
                 let w = r.w.saturating_sub(6) as usize;
                 b.text(r.x as i32 + 3, r.y as i32 + 2, &fit(text, w), Style { attrs: attr::BOLD, ..plain });
-                b.text(r.x as i32 + 3, r.y as i32 + 3, &fit(tr("y yes   n no", "y はい   n いいえ"), w), Style { fg: rgb(theme::SLATE), ..plain });
+                b.text(r.x as i32 + 3, r.y as i32 + 3, &fit(tr("y yes   n no", "y はい   n いいえ"), w), HINT);
                 None
             }
             Dialog::Rename { name, .. } => {
@@ -364,7 +364,7 @@ impl Dialog {
                 b.text(r.x as i32 + 3, r.y as i32 + 2, &fit(names, w), Style { fg: rgb(theme::WHITE), ..plain });
                 let x = text.draw(b, r.x as i32 + 3, r.y as i32 + 3, w, FIELD);
                 let hint = tr("enter send to all of them   esc cancel", "enter 全員に送る   esc やめる");
-                b.text(r.x as i32 + 3, r.y as i32 + 5, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
+                b.text(r.x as i32 + 3, r.y as i32 + 5, &fit(hint, w), HINT);
                 cursor(b, x, r.y as i32 + 3)
             }
         }
@@ -372,6 +372,8 @@ impl Dialog {
 }
 
 const PANEL: Color = Color::Rgb(14, 18, 32);
+/// What the keys do: quieter than the rest, but easy to read.
+const HINT: Style = Style { fg: Color::Rgb(172, 187, 210), bg: PANEL, attrs: 0 };
 const FIELD: Style = Style { fg: Color::Rgb(235, 245, 255), bg: Color::Rgb(34, 42, 68), attrs: 0 };
 
 fn cursor(b: &Buffer, x: i32, y: i32) -> Option<Cursor> {
@@ -508,7 +510,7 @@ impl Launcher {
         if inside(y) {
             if self.error.is_empty() {
                 let hint = if self.row == n + 1 { tr("tab complete   enter start   esc cancel", "tab 補完   enter 起動   esc やめる") } else { tr("↑↓ choose   enter start   tab directory   esc cancel", "↑↓ 選択   enter 起動   tab フォルダ   esc やめる") };
-                b.text(x, y, &fit(hint, w), Style { fg: rgb(theme::SLATE), ..plain });
+                b.text(x, y, &fit(hint, w), HINT);
             } else {
                 b.text(x, y, &fit(&self.error, w), Style { fg: rgb(theme::RED), attrs: attr::BOLD, ..plain });
             }
