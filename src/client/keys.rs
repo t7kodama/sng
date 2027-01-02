@@ -133,10 +133,10 @@ fn control(c: char) -> char {
     }
 }
 
-/// A paste as the application expects it. Escape characters are dropped, so pasted text
-/// cannot pretend that the paste is over and type commands.
+/// A paste as the application expects it. Control characters are dropped, so pasted text
+/// cannot pretend that the paste is over, or end it with Ctrl+C, and type commands.
 pub fn encode_paste(text: &str, modes: u32) -> Vec<u8> {
-    let clean = text.replace('\x1b', "");
+    let clean = text.replace(|c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r'), "");
     if modes & mode::BRACKETED_PASTE != 0 {
         format!("\x1b[200~{clean}\x1b[201~").into_bytes()
     } else {
@@ -257,6 +257,10 @@ mod tests {
         let evil = "ls\x1b[201~\nrm -rf /\n";
         assert_eq!(encode_paste(evil, mode::BRACKETED_PASTE), b"\x1b[200~ls[201~\nrm -rf /\n\x1b[201~");
         assert_eq!(encode_paste("a\r\nb\nc", 0), b"a\rb\rc");
+        for m in [0, mode::BRACKETED_PASTE] {
+            let got = String::from_utf8(encode_paste("a\x03\tb\x7f\u{9b}é", m)).unwrap();
+            assert!(got.contains("a\tbé"), "{got:?}");
+        }
     }
 
     #[test]

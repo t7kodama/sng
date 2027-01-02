@@ -186,6 +186,26 @@ fn two_starts_at_once_are_told_apart() {
     assert!(kept.contains("/k") && !kept.contains("no-such-program"), "{kept}");
 }
 
+/// The console delivers a paste as keys, and on the top screen keys are commands.
+#[test]
+fn a_paste_on_the_top_screen_is_no_command() {
+    let s = server("off");
+    assert!(s.cli(&["new", "--name", "alpha", "--", "cmd.exe", "/k", "echo inside alpha"]).status.success());
+    let t = Terminal::open(&s, 110, 32);
+    t.wait_text("AGENTS 1");
+    for paste in ["xy", "n3echo planted\r", "1echo planted\r", "q quit"] {
+        t.keys(paste);
+        std::thread::sleep(Duration::from_millis(700));
+        t.wait_text("AGENTS 1");
+        assert!(!t.screen().join("\n").contains("planted"), "{paste:?}: {}", t.screen().join("\n"));
+    }
+    // Typed keys still are, and a paste after them goes where they lead.
+    t.keys("1");
+    t.wait_inside("inside alpha");
+    t.keys("echo one\x03%RANDOM:~0,0%two\recho three\r");
+    t.wait_inside("onetwo");
+}
+
 /// FLOW with agents that only pretend. Needs `cargo build --workspace` and the path of the
 /// resulting actor.exe in SNG_ACTOR; without that there is nothing to do here.
 #[test]
