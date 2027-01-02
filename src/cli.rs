@@ -230,3 +230,15 @@ fn hook() -> Option<()> {
     }
     conn.send(&ClientMsg::Conversation { pane, id: talk? }).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_readme_installs_this_release() {
+        // Without a tag, cargo would take whatever is on main.
+        let command = concat!("cargo install --locked --git https://github.com/t7kodama/sng --tag v", env!("CARGO_PKG_VERSION"), " sng\n");
+        for readme in [include_str!("../README.md"), include_str!("../README.ja.md")] {
+            assert!(readme.replace('\r', "").contains(command), "README needs: {command}");
+        }
+    }
+}

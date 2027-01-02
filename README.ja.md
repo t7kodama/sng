@@ -38,7 +38,7 @@ gh release verify-asset sng-linux-x64.tar.gz -R t7kodama/sng
 表にない環境では、Rust 1.89 以降を使ってビルドします。
 
 ```sh
-cargo install --locked --git https://github.com/t7kodama/sng sng
+cargo install --locked --git https://github.com/t7kodama/sng --tag v0.2.0 sng
 ```
 
 動かしたいエージェント（Claude Code、Codex、Antigravity CLI など）は、別にインストールしておきます。準備ができたら `sng` を実行します。

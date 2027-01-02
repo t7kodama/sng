@@ -38,7 +38,7 @@ The programs carry no certificate of Apple or Microsoft, so your system may warn
 On other systems, build it with Rust 1.89 or later:
 
 ```sh
-cargo install --locked --git https://github.com/t7kodama/sng sng
+cargo install --locked --git https://github.com/t7kodama/sng --tag v0.2.0 sng
 ```
 
 Install the agents you want to run separately, such as [Claude Code](https://claude.com/claude-code), [Codex](https://github.com/openai/codex) or [Antigravity CLI](https://antigravity.google/docs/overview/?tab=cli). Then run `sng`.
