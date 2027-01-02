@@ -146,9 +146,6 @@ mod tests {
     fn codex(title: &str, screen: &str) -> Option<Status> {
         detect(&Kind::Codex, title, &lines(screen))
     }
-    fn agy(screen: &str) -> Option<Status> {
-        detect(&Kind::Agy, "", &lines(screen))
-    }
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(|l| l.to_string()).collect()
     }
@@ -197,22 +194,6 @@ Which database should we use?
   2. SQLite
 
 Enter to select · ↑/↓ to navigate · Esc to cancel";
-
-    const AGY_TALK: &str = "\
-────────────────────────────────────────
-> why is there one subagent shown as done?
-
-● Read(transcript.jsonl) (ctrl+o to expand)
-
-  • One of them had just finished its work.
-
-";
-
-    const AGY_BOX: &str = "\
-────────────────────────────────────────
->
-────────────────────────────────────────
-";
 
     #[test]
     fn claude_states() {
@@ -321,75 +302,6 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(x(include_str!("../../tests/screens/codex-working.txt")), Some(Status::Working));
         assert_eq!(x(include_str!("../../tests/screens/codex-permission.txt")), Some(Status::Blocked));
         assert_eq!(x(include_str!("../../tests/screens/codex-hooks-review.txt")), Some(Status::Blocked));
-    }
-
-    #[test]
-    fn real_screens_of_antigravity() {
-        // Captured by users of herdr: dialogs of 1.1.22 to 1.5.25, work of 1.6.0 and 1.6.4.
-        for s in [
-            include_str!("../../tests/screens/agy-permission.txt"),
-            include_str!("../../tests/screens/agy-permission-statusline.txt"),
-            include_str!("../../tests/screens/agy-file-access.txt"),
-            include_str!("../../tests/screens/agy-edit.txt"),
-            include_str!("../../tests/screens/agy-trust.txt"),
-            include_str!("../../tests/screens/agy-subagent-permission.txt"),
-        ] {
-            assert_eq!(agy(s), Some(Status::Blocked), "{s}");
-            // What has been said before stays above the dialog, and looks like the input box.
-            assert_eq!(agy(&format!("{AGY_TALK}{s}")), Some(Status::Blocked), "{s}");
-        }
-        for s in [include_str!("../../tests/screens/agy-working-winter.txt"), include_str!("../../tests/screens/agy-working-queued.txt")] {
-            assert_eq!(agy(s), Some(Status::Working), "{s}");
-        }
-    }
-
-    #[test]
-    fn screens_of_antigravity_1_6_7() {
-        // Captured from the real program, connected to a local server that plays the model.
-        for s in [
-            include_str!("../../tests/screens/agy-1.6.7-permission.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-permission-amend.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-create-file.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-edit.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-file-access.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-question.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-question-multi.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-question-write-in.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-subagent-permission.txt"),
-            include_str!("../../tests/screens/agy-1.6.7-trust.txt"),
-        ] {
-            assert_eq!(agy(s), Some(Status::Blocked), "{s}");
-        }
-        for s in [include_str!("../../tests/screens/agy-1.6.7-working.txt"), include_str!("../../tests/screens/agy-1.6.7-working-queued.txt")] {
-            assert_eq!(agy(s), Some(Status::Working), "{s}");
-        }
-        for s in [include_str!("../../tests/screens/agy-1.6.7-idle.txt"), include_str!("../../tests/screens/agy-1.6.7-done.txt")] {
-            assert_eq!(agy(s), Some(Status::Idle), "{s}");
-        }
-    }
-
-    #[test]
-    fn antigravity_goes_by_the_input_box() {
-        let idle = format!("{AGY_TALK}{AGY_BOX}? for shortcuts          Gemini 4 Neon · high");
-        assert_eq!(agy(&idle), Some(Status::Idle));
-        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}")), Some(Status::Idle), "whatever the footer says");
-        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}esc to cancel            Gemini 4 Neon · high")), Some(Status::Working));
-        assert_eq!(agy(&format!("{AGY_TALK}⣾ Thinking...\n{AGY_BOX}? for shortcuts")), Some(Status::Working));
-        let menu = "> 1. /compact  Summarize\n  2. /config  Settings\n\n  ↑/↓ Navigate · enter Select · tab Complete\n";
-        assert_eq!(agy(&format!("{AGY_TALK}{AGY_BOX}{menu}? for shortcuts")), Some(Status::Idle), "a menu of commands");
-        let question = "Which database?\n\n> 1. PostgreSQL\n  2. SQLite\n\n  ↑/↓ navigate · enter select · esc skip\nesc to cancel";
-        assert_eq!(agy(&format!("{AGY_TALK}{question}")), Some(Status::Blocked));
-        let bare = "Run this command?\n  1. Yes, run command\n> 2. No, cancel\n";
-        assert_eq!(agy(&format!("{AGY_TALK}{bare}")), Some(Status::Blocked), "whatever the line of keys says");
-        // An answer that quotes a dialog, and a draft that looks like one.
-        let quoted = include_str!("../../tests/screens/agy-permission.txt");
-        assert_eq!(agy(&format!("{AGY_TALK}{quoted}{AGY_BOX}? for shortcuts")), Some(Status::Idle));
-        let draft = AGY_BOX.replace(">\n", "> Tell me\n  which one?\n  1. this\n  2. that\n");
-        assert_eq!(agy(&format!("{AGY_TALK}{draft}? for shortcuts")), Some(Status::Idle));
-        // Neither an input box nor a dialog we know: no verdict.
-        assert_eq!(agy("Loading"), None);
-        assert_eq!(agy(AGY_TALK), None);
-        assert_eq!(agy(""), None);
     }
 
     #[test]

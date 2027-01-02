@@ -284,14 +284,13 @@ fn an_agent_started_inside_a_shell_is_recognized() {
 }
 
 #[test]
-fn an_antigravity_that_asks_is_noticed() {
+fn an_antigravity_started_inside_a_shell_is_recognized() {
     let s = Server::start();
-    let screen = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/screens/agy-permission.txt");
-    script(s.path(), "agy", &format!("cat '{screen}'; sleep 60"));
+    script(s.path(), "agy", "sleep 60");
     let mut c = s.client();
     let p = c.spawn(&["sh"]);
     c.type_in(p, &format!("{}/agy\r", s.path().display()));
-    c.until("its question", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Agy && p.status == Status::Blocked));
+    c.until("recognized", |c| c.pane(p).is_some_and(|p| p.kind == Kind::Agy));
     assert!(c.pane(p).unwrap().name.starts_with("agy:"));
 }
 

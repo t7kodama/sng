@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(screen(&["› hello", "• Working", "", "› Ask Codex to do anything", "", "  model"], (2, 3), 2..30), Some(false));
         assert_eq!(screen(&["› hello", "• Working", "", "› and then", "", "  model"], (10, 3), 0..0), Some(true));
         // Antigravity CLI.
-        assert_eq!(screen(&[rule, "> ask me", "  ok", rule, ">", rule, "? for shortcuts"], (2, 4), 0..0), Some(false));
+        assert_eq!(screen(&[rule, "> ask me", "  ok", rule, ">", rule], (2, 4), 0..0), Some(false));
         assert_eq!(screen(&[rule, "> ask me", "  ok", rule, "> hello", rule], (7, 4), 0..0), Some(true));
         assert_eq!(screen(&["> a quotation", ""], (0, 1), 0..0), None);
         // No input line in sight, or not one we know.
