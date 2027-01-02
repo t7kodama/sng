@@ -199,6 +199,20 @@ fn a_paste_on_the_top_screen_is_no_command() {
         t.wait_text("AGENTS 1");
         assert!(!t.screen().join("\n").contains("planted"), "{paste:?}: {}", t.screen().join("\n"));
     }
+    // The first key may come alone. A busy machine can make a pause of it, but seldom.
+    for lines in [1, 2] {
+        let clean = (0..5).filter(|n| {
+            t.keys("1");
+            std::thread::sleep(Duration::from_millis(3));
+            t.paste(&format!("echo planted{lines}{n}\r").repeat(lines));
+            std::thread::sleep(Duration::from_millis(700));
+            let screen = t.screen().join("\n");
+            t.keys(&format!("{PREFIX} "));
+            t.wait_text("AGENTS 1");
+            !screen.contains(&format!("planted{lines}{n}"))
+        });
+        assert!(clean.count() >= 3, "{lines} lines: {}", t.screen().join("\n"));
+    }
     // Typed keys still are, and a paste after them goes where they lead.
     t.keys("1");
     t.wait_inside("inside alpha");
