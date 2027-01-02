@@ -92,7 +92,7 @@ fn run_batch(cmd: &mut CommandBuilder, file: &std::path::Path, launch: &Launch) 
     }
     // cmd.exe takes the quotes off a path with a blank, and off the arguments with it. So give it
     // the name only, and let it look where the file is.
-    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(dir) = file.parent().filter(|_| launch.argv[0].contains(['/', '\\'])) {
         let path = cmd.get_env("PATH").unwrap_or_default().to_os_string();
         cmd.env("PATH", std::env::join_paths(std::iter::once(launch.cwd.join(dir)).chain(std::env::split_paths(&path)))?);
     }
