@@ -197,16 +197,8 @@ fn revive(shared: &Arc<Shared>, tab: &Tab, all: &[Tab], trouble: &mut Vec<String
                 format!("{}:{folder}", p.agent.as_deref().unwrap_or("shell"))
             })
         };
-        let beside = place.map(|x| x.0);
-        let mut note = (p.inside && p.agent.is_none()).then(|| tr("its agent ran inside another command; start it yourself", "エージェントが別のコマンドの中で動いていたので、自分で起動してください").to_string());
-        let mut started = start_again(shared, p, all, beside);
-        // A shell may know commands that are not in our PATH, such as an alias.
-        if let (Err(e), true, true) = (&started, p.inside, p.agent.is_some()) {
-            note = Some(format!("{e:#}"));
-            started = start_again(shared, &saved::Pane { agent: None, ..p.clone() }, all, beside);
-        }
-        match started {
-            Ok((pane, t)) => {
+        match start_again(shared, p, all, place.map(|x| x.0)) {
+            Ok((pane, t, note)) => {
                 new.insert(id, pane);
                 place.get_or_insert((pane, t));
                 shared.core.lock().building = Some(t);
@@ -237,7 +229,8 @@ fn revive(shared: &Arc<Shared>, tab: &Tab, all: &[Tab], trouble: &mut Vec<String
     Some(Tab { root, focus: tab.focus, zoom: None, panes: left_out })
 }
 
-fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Option<PaneId>) -> Result<(PaneId, TabId)> {
+/// Returns the new pane, and what to say when it has a shell in place of the agent.
+fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Option<PaneId>) -> Result<(PaneId, TabId, Option<String>)> {
     if !p.cwd.is_dir() {
         bail!("{}: {}", tr("its folder is gone", "フォルダがありません"), p.cwd.display());
     }
@@ -250,13 +243,21 @@ fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Optio
         }
         None => Vec::new(),
     };
+    let mut note = (p.inside && p.agent.is_none()).then(|| tr("its agent ran inside another command; start it yourself", "エージェントが別のコマンドの中で動いていたので、自分で起動してください").to_string());
     let spec = SpawnSpec { argv, cwd: Some(p.cwd.clone()), name: p.name.clone(), split: beside.map(|b| (b, Dir::Right)), env: environment(), private: false };
     let mut core = shared.core.lock();
     if core.stopping {
         bail!("stopping");
     }
-    let (pane, tab) = spawn(shared, &mut core, spec)?;
-    if let Some(slot) = core.slots.get_mut(&pane).filter(|_| p.agent.is_some()) {
+    let (pane, tab) = match spawn(shared, &mut core, spec.clone()) {
+        // A shell may know commands that are not in our PATH, such as an alias.
+        Err(e) if p.inside && p.agent.is_some() => {
+            note = Some(format!("{e:#}"));
+            spawn(shared, &mut core, SpawnSpec { argv: Vec::new(), ..spec })?
+        }
+        started => started?,
+    };
+    if let Some(slot) = core.slots.get_mut(&pane).filter(|_| p.agent.is_some() && note.is_none()) {
         slot.talk = p.talk.clone();
         // Put those in line who were cut off, or have an answer nobody has read.
         let gist = match &p.left {
@@ -270,7 +271,7 @@ fn start_again(shared: &Arc<Shared>, p: &saved::Pane, all: &[Tab], beside: Optio
             slot.tracker.set(Status::Done, Instant::now());
         }
     }
-    Ok((pane, tab))
+    Ok((pane, tab, note))
 }
 
 /// The same conversation must not go on in two places. Waits a little for an agent from

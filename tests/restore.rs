@@ -356,6 +356,25 @@ fn an_agent_only_the_shell_knows_leaves_a_shell() {
 }
 
 #[test]
+fn a_conversation_that_is_open_elsewhere_is_not_forgotten() {
+    let mut d = Den::new("");
+    let mut c = d.s.client();
+    let p = typed(&d, &mut c, "open", "claude");
+    c.type_in(p, "hello\r");
+    d.wait_saved("open-talk");
+    let mut other = Command::new(d.s.path().join("claude")).args(["--resume", "open-talk"]).current_dir(d.s.path().join("open")).env("SNG_BIN", BIN).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let mut c = reopen(&mut d);
+    let said = complaint(&mut c);
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(said.contains("claude:open"), "{said}");
+    c.send(ClientMsg::List);
+    while !matches!(c.recv(), ServerMsg::State(_)) {}
+    assert_eq!(c.state.panes.len(), 0, "no shell in its place");
+    assert!(d.saved().contains("open-talk"), "{}", d.saved());
+}
+
+#[test]
 fn nobody_comes_back_without_their_sandbox() {
     let mut d = Den::new("");
     let mut c = d.s.client();
