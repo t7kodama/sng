@@ -113,7 +113,7 @@ pub fn draw(b: &mut Buffer, r: Rect, card: &Card, ground: &dyn Fn(u16, u16) -> R
     if matches!(p.status, Status::Blocked | Status::Done) && !p.gist.is_empty() && iw >= 8 {
         // The agent has told us what it wants: that reads better than a cut-off screen.
         let mut lines = wrap(&p.gist, iw);
-        let options = if blocked { card.screen.map(|s| options(s, rows.saturating_sub(lines.len()))).unwrap_or_default() } else { Vec::new() };
+        let options = if blocked { card.screen.map(|s| options(s, rows.saturating_sub(lines.len()), &p.kind)).unwrap_or_default() } else { Vec::new() };
         let cut = lines.len() > rows;
         lines.truncate(rows);
         if let (true, Some(l)) = (cut, lines.last_mut()) {
@@ -278,10 +278,11 @@ pub fn gist(info: &PaneInfo, screen: Option<&Screen>) -> String {
 }
 
 /// The answers a dialog offers: `❯ 1. Yes`, `  2. No`.
-fn options(s: &Screen, n: usize) -> Vec<&Row> {
+fn options<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
     let offers = |r: &&Row| {
         let t = string(r);
-        let t = t.trim().trim_start_matches(['❯', '›', ' ']);
+        let t = t.trim();
+        let t = if *kind == Kind::Agy { t.trim_start_matches(['>', ' ']) } else { t.trim_start_matches(['❯', '›', ' ']) };
         t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().nth(1) == Some('.')
     };
     let v: Vec<&Row> = s.lines.iter().rev().filter(offers).take(9).collect();
@@ -345,6 +346,14 @@ mod tests {
         assert_eq!(q(include_str!("../../../tests/screens/agy-subagent-permission.txt"))[..2], ["┃ self needs approval for Bash", "┃ ● Bash(sleep 1)"]);
         let info = crate::client::world::fake_pane(1, 1, "agy:api", Status::Blocked);
         assert_eq!(gist(&info, Some(&screen(include_str!("../../../tests/screens/agy-edit.txt")))), "Accept this file edit? · 2. Yes, and always allow non-workspace access");
+    }
+
+    #[test]
+    fn the_selected_answer_of_antigravity_is_offered_too() {
+        let s = screen(include_str!("../../../tests/screens/agy-edit.txt"));
+        assert_eq!(text(options(&s, 9, &Kind::Agy)), ["> 1. Yes, accept this change", "2. Yes, and always allow non-workspace access", "3. No, reject this change"]);
+        let quote = screen("> 1. a quotation\n❯ 1. Yes\n  2. No");
+        assert_eq!(text(options(&quote, 9, &Kind::Claude)), ["❯ 1. Yes", "2. No"]);
     }
 
     #[test]
