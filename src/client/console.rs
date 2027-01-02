@@ -91,10 +91,14 @@ mod imp {
             let was = WAS.load(Ordering::SeqCst);
             if let (Some(i), Some(now)) = (info(was), info(own)) {
                 let (w, h) = (now.srWindow.Right - now.srWindow.Left + 1, now.srWindow.Bottom - now.srWindow.Top + 1);
-                let room = COORD { X: i.dwSize.X.max(w), Y: i.dwSize.Y.max(h) };
-                SetConsoleScreenBufferSize(was, room);
-                let top = i.srWindow.Top.max(i.dwCursorPosition.Y - h + 1).min(room.Y - h);
-                SetConsoleWindowInfo(was, 1, &SMALL_RECT { Left: 0, Top: top, Right: w - 1, Bottom: top + h - 1 });
+                SetConsoleScreenBufferSize(was, COORD { X: i.dwSize.X.max(w), Y: i.dwSize.Y.max(h) });
+                // That wraps the lines anew, which moves the cursor.
+                let i = info(was).unwrap_or(i);
+                // Where it was, but with the cursor in it.
+                let start = |old: i16, cursor: i16, len: i16, all: i16| old.max(cursor - len + 1).min(cursor).min(all - len);
+                let left = start(i.srWindow.Left, i.dwCursorPosition.X, w, i.dwSize.X);
+                let top = start(i.srWindow.Top, i.dwCursorPosition.Y, h, i.dwSize.Y);
+                SetConsoleWindowInfo(was, 1, &SMALL_RECT { Left: left, Top: top, Right: left + w - 1, Bottom: top + h - 1 });
             }
             SetStdHandle(STD_OUTPUT_HANDLE, was);
             SetConsoleActiveScreenBuffer(was);

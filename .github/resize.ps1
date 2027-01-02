@@ -1,5 +1,5 @@
 # Changes the size of a console window with sng in it, again and again. The console of Server 2022
-# does not survive that by itself, like the one of Windows 10 (issue 11).
+# does not survive that by itself, like the one of Windows 10 (issue 11). Then leaves sng there.
 param([string]$ConHost = 'conhost.exe', [int]$Times = 3)
 if (-not $env:CI) { throw 'This changes the settings of your console. It is for CI.' }
 $ErrorActionPreference = 'Stop'
@@ -44,6 +44,15 @@ foreach ($wrap in 1, 0) {
     else { $result = 'fine' }
     "wrap $wrap, time $time, $i changes: $result"
     Stop-Process -Id $shell.Id, $console.Id -Force -ErrorAction SilentlyContinue
+  }
+  foreach ($how in 'maximize', 'shrink') {
+    $out = "$env:SNG_DIR\leave.txt"
+    Remove-Item $out -ErrorAction SilentlyContinue
+    $console = Start-Process $ConHost -PassThru -ArgumentList "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""$PSScriptRoot\leave.ps1"" -Exe ""$exe"" -How $how -Out ""$out"""
+    if (-not $console.WaitForExit(60000)) { Stop-Process -Id $console.Id -Force }
+    $result = if (Test-Path $out) { @(Get-Content $out) } else { 'no answer' }
+    if ($result[0] -ne 'fine') { $failed++ }
+    "wrap $wrap, leaving after $how`: $($result -join "`n")"
   }
 }
 & $exe stop
