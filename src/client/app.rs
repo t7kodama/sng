@@ -6,6 +6,7 @@
 use super::conn::Conn;
 use super::dialog::{Candidate, Dialog, Outcome};
 use super::flow::{Flow, Key, Step};
+use super::history::{Entry, History};
 use super::keys::is_key;
 use super::notify;
 use super::termview::{Act, FlowBand, TermView};
@@ -21,8 +22,9 @@ use crate::layout::{Dir, Toward};
 use crate::proto::*;
 use anyhow::{bail, Result};
 use crossterm::event::{self, Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::collections::VecDeque;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
@@ -122,6 +124,8 @@ struct App {
     window_focused: bool,
     /// Open the next pane that gets spawned.
     open_spawned: bool,
+    /// What goes to the history once it has been spawned, in the order it was asked for.
+    launched: VecDeque<Option<Entry>>,
     /// A tab we opened before the state that mentions it has arrived.
     awaited: Option<TabId>,
     /// The pane we asked the server to focus, until it says so too.
@@ -203,6 +207,7 @@ pub fn run(config: Config) -> Result<()> {
         toast: None,
         window_focused: true,
         open_spawned: false,
+        launched: VecDeque::new(),
         awaited: None,
         focusing: None,
         hush: None,
@@ -716,11 +721,18 @@ impl App {
             ServerMsg::Bye => self.quit = Some(String::new()),
             ServerMsg::Error(e) => {
                 self.held = None;
+                // shortcut: taken for the answer to the oldest start. If it is about something else,
+                // the history may miss an entry, or get that of a later start which then fails;
+                // number the requests if that matters.
+                self.launched.pop_front();
                 self.toast(e, theme::RED);
             }
             ServerMsg::Spawned { pane, tab } => {
                 if let Some(h) = &mut self.held {
                     h.pane = Some(pane);
+                }
+                if let Some(Err(e)) = self.launched.pop_front().flatten().map(|e| History::load(&crate::paths::runtime()).add(e)) {
+                    self.toast(say!("not added to the history: {e}", "起動履歴に保存できませんでした: {e}"), theme::AMBER);
                 }
                 if std::mem::take(&mut self.open_spawned) {
                     self.awaited = Some(tab);
@@ -969,7 +981,7 @@ impl App {
         let mut seen = std::collections::HashSet::new();
         let rows = order.into_iter().filter(|p| seen.insert(*p)).filter_map(|id| {
             let p = self.world.pane(id)?;
-            let place = p.cwd.replace(&*crate::paths::home().to_string_lossy(), "~");
+            let place = crate::paths::short(Path::new(&p.cwd));
             let gist = cards::gist(p, self.world.screens.get(&id));
             let about: Vec<&str> = [p.topic.as_str(), &gist, &place].into_iter().filter(|s| !s.is_empty()).collect();
             Some(Candidate { pane: id, sign: theme::status_sign(p.status), color: theme::status_color(p.status), name: p.name.clone(), about: about.join("  ·  ") })
@@ -1027,7 +1039,7 @@ impl App {
     fn launch(&mut self, split: Option<Dir>) {
         let split = split.and_then(|d| Some((self.current()?, d)));
         let cwd = split.and_then(|(p, _)| self.world.pane(p)).map(|p| PathBuf::from(&p.cwd)).filter(|d| d.is_dir());
-        self.dialog = Some(Dialog::launch(&self.config, cwd.unwrap_or_else(|| self.cwd.clone()), split));
+        self.dialog = Some(Dialog::launch(&self.config, cwd.unwrap_or_else(|| self.cwd.clone()), split, History::load(&crate::paths::runtime())));
     }
 
     fn end(&mut self) {
@@ -1232,10 +1244,13 @@ impl App {
                 self.open(p)?;
             }
             Outcome::Do(m) => {
-                self.dialog = None;
+                let launched = self.dialog.take().and_then(|mut d| d.launched());
                 self.open_spawned = matches!(&m, ClientMsg::Spawn(s) if s.split.is_none());
                 match &m {
-                    ClientMsg::Spawn(_) => self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() }),
+                    ClientMsg::Spawn(_) => {
+                        self.launched.push_back(launched);
+                        self.held = Some(Held { since: Instant::now(), pane: None, inputs: Vec::new() });
+                    }
                     ClientMsg::Kill { pane } => self.ending = Some(*pane),
                     _ => {}
                 }
@@ -1368,6 +1383,10 @@ impl App {
             if click {
                 let o = d.click(m.column, m.row);
                 return self.outcome(o);
+            }
+            if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                d.wheel(m.kind == MouseEventKind::ScrollDown);
+                self.dirty = true;
             }
             return Ok(());
         }

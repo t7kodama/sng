@@ -1,6 +1,7 @@
 //! Questions the program asks: what to start, whether to end something, a new name.
 
 use crate::lang::{say, tr};
+use super::history::{Entry, History};
 use super::theme::{self, rgb};
 use crate::config::Config;
 use crate::gfx::buffer::{fit, width, Buffer, Style};
@@ -106,12 +107,25 @@ pub struct Field {
 pub struct Launcher {
     presets: Vec<Preset>,
     row: usize,
+    /// The row that starts from the directory: a preset, or the command line.
+    chosen: usize,
+    /// Nothing has been touched yet: a digit is meant for the presets, wherever the cursor is.
+    fresh: bool,
     command: Field,
     dir: Field,
     split: Option<(PaneId, Dir)>,
     error: String,
     zones: Vec<(Rect, usize)>,
     frame: Rect,
+    history: History,
+    /// The entry under the cursor while the history is open.
+    browsing: Option<usize>,
+    /// Asks whether to remove them all.
+    wiping: bool,
+    /// Opens the history.
+    button: Rect,
+    /// What to remember once it has started.
+    launched: Option<Entry>,
 }
 
 struct Preset {
@@ -214,18 +228,45 @@ impl Field {
 }
 
 impl Dialog {
-    pub fn launch(config: &Config, cwd: PathBuf, split: Option<(PaneId, Dir)>) -> Dialog {
+    /// A new agent begins with what was started last, a split with the place it is made in.
+    pub fn launch(config: &Config, cwd: PathBuf, split: Option<(PaneId, Dir)>, history: History) -> Dialog {
         let presets = config.agents.iter().map(|p| Preset { name: p.name.clone(), installed: p.command.first().is_none_or(|c| on_path(c)), argv: p.command.clone() });
-        Dialog::Launch(Launcher {
-            presets: presets.collect(),
+        let mut presets: Vec<Preset> = presets.collect();
+        let shell = |argv: &[String]| argv.is_empty();
+        if history.entries().iter().any(|e| shell(&e.argv)) && !presets.iter().any(|p| shell(&p.argv)) {
+            presets.push(Preset { name: "Shell".into(), installed: true, argv: Vec::new() });
+        }
+        let last = history.entries().first().filter(|_| split.is_none()).cloned();
+        let dir = last.as_ref().map(|e| e.dir.clone()).filter(|d| d.is_dir()).unwrap_or(cwd);
+        let mut l = Launcher {
+            presets,
             row: 0,
+            chosen: 0,
+            fresh: true,
             command: Field::default(),
-            dir: Field::new(&cwd.to_string_lossy()),
+            dir: Field::new(&dir.to_string_lossy()),
             split,
             error: String::new(),
             zones: Vec::new(),
             frame: Rect::default(),
-        })
+            history,
+            browsing: None,
+            wiping: false,
+            button: Rect::default(),
+            launched: None,
+        };
+        if let Some(e) = last {
+            l.choose(&e.argv);
+        }
+        Dialog::Launch(l)
+    }
+
+    /// What to remember once the thing it has asked for has started.
+    pub fn launched(&mut self) -> Option<Entry> {
+        match self {
+            Dialog::Launch(l) => l.launched.take(),
+            _ => None,
+        }
     }
 
     pub fn confirm(text: impl Into<String>, act: ClientMsg) -> Dialog {
@@ -240,10 +281,12 @@ impl Dialog {
         if e.kind == KeyEventKind::Release {
             return Outcome::Stay;
         }
-        if e.code == KeyCode::Esc || (e.code == KeyCode::Char('c') && e.modifiers.contains(KeyModifiers::CONTROL)) {
+        if e.code == KeyCode::Char('c') && e.modifiers.contains(KeyModifiers::CONTROL) {
             return Outcome::Close;
         }
         match self {
+            Dialog::Launch(l) if l.browsing.is_some() => l.browse(e),
+            _ if e.code == KeyCode::Esc => Outcome::Close,
             Dialog::Help { .. } => Outcome::Close,
             Dialog::Confirm { act, .. } => match e.code {
                 KeyCode::Char('y' | 'Y') => Outcome::Do(act.clone()),
@@ -288,7 +331,7 @@ impl Dialog {
             Dialog::Rename { name, .. } => name,
             Dialog::Instruct { text, .. } => text,
             Dialog::Find(f) => &mut f.query,
-            Dialog::Launch(l) => match l.field() {
+            Dialog::Launch(l) if l.browsing.is_none() => match l.field() {
                 Some(f) => f,
                 None => return,
             },
@@ -300,19 +343,19 @@ impl Dialog {
         }
     }
 
+    /// The wheel goes through the history.
+    pub fn wheel(&mut self, down: bool) {
+        if let Dialog::Launch(l) = self {
+            let last = l.history.entries().len().saturating_sub(1);
+            if let Some(at) = l.browsing {
+                l.turn(Some(if down { (at + 3).min(last) } else { at.saturating_sub(3) }));
+            }
+        }
+    }
+
     pub fn click(&mut self, x: u16, y: u16) -> Outcome {
         match self {
-            Dialog::Launch(l) if l.frame.contains(x, y) => match l.zones.iter().find(|z| z.0.contains(x, y)).map(|z| z.1) {
-                Some(row) => {
-                    l.row = row;
-                    if row < l.presets.len() {
-                        l.start()
-                    } else {
-                        Outcome::Stay
-                    }
-                }
-                None => Outcome::Stay,
-            },
+            Dialog::Launch(l) if l.frame.contains(x, y) => l.click(x, y),
             Dialog::Find(f) => f.zones.iter().find(|z| z.0.contains(x, y)).map_or(Outcome::Close, |z| Outcome::Open(z.1)),
             _ => Outcome::Close,
         }
@@ -407,6 +450,7 @@ impl Launcher {
     }
 
     fn field(&mut self) -> Option<&mut Field> {
+        self.fresh = false;
         match self.row.checked_sub(self.presets.len()) {
             Some(0) => Some(&mut self.command),
             Some(_) => Some(&mut self.dir),
@@ -416,19 +460,20 @@ impl Launcher {
 
     fn key(&mut self, e: &KeyEvent) -> Outcome {
         self.error.clear();
+        let fresh = std::mem::take(&mut self.fresh);
         let dir_row = self.rows() - 1;
         match e.code {
             KeyCode::Enter => return self.start(),
-            KeyCode::Up => self.row = (self.row + self.rows() - 1) % self.rows(),
-            KeyCode::Down => self.row = (self.row + 1) % self.rows(),
-            KeyCode::BackTab => self.row = (self.row + self.rows() - 1) % self.rows(),
+            KeyCode::Up | KeyCode::BackTab => self.go((self.row + self.rows() - 1) % self.rows()),
+            KeyCode::Down => self.go((self.row + 1) % self.rows()),
             KeyCode::Tab if self.row == dir_row => {
                 if let Some(done) = complete_dir(&self.dir.value()) {
                     self.dir = Field::new(&done);
                 }
             }
-            KeyCode::Tab => self.row = dir_row,
-            KeyCode::Char(c @ '1'..='9') if self.row < self.presets.len() => {
+            KeyCode::Tab => self.go(dir_row),
+            KeyCode::Char('r') if e.modifiers.contains(KeyModifiers::CONTROL) => self.open_history(),
+            KeyCode::Char(c @ '1'..='9') if self.row < self.presets.len() || (fresh && self.presets.len() > c as usize - '1' as usize) => {
                 let n = c as usize - '1' as usize;
                 if n < self.presets.len() {
                     self.row = n;
@@ -444,31 +489,166 @@ impl Launcher {
         Outcome::Stay
     }
 
+    fn go(&mut self, row: usize) {
+        if self.row <= self.presets.len() {
+            self.chosen = self.row;
+        }
+        self.row = row;
+    }
+
     fn start(&mut self) -> Outcome {
-        let typed = split_command(&self.command.value());
         // From the directory field, start what was chosen above it.
-        let argv = match (self.presets.get(self.row), typed) {
+        let row = if self.row > self.presets.len() { self.chosen } else { self.row };
+        // As in a shell, a blank in front keeps a command out of the history.
+        let mut secret = false;
+        let argv = match (self.presets.get(row), split_command(&self.command.value())) {
             (Some(p), _) => p.argv.clone(),
             (None, Err(e)) => {
                 self.error = e;
                 return Outcome::Stay;
             }
-            (None, Ok(argv)) if !argv.is_empty() => argv,
-            (None, Ok(_)) if self.row == self.presets.len() => {
+            (None, Ok(argv)) if argv.is_empty() => {
                 self.error = tr("type a command, or choose one above", "コマンドを入力するか、上から選んでください").into();
                 return Outcome::Stay;
             }
-            _ => self.presets.first().map(|p| p.argv.clone()).unwrap_or_default(),
+            (None, Ok(argv)) => {
+                secret = self.command.text[0].is_whitespace();
+                argv
+            }
         };
         let dir = expand(&self.dir.value());
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
         if !dir.is_dir() {
             self.error = format!("{}: {}", tr("no such directory", "フォルダがありません"), dir.display());
             return Outcome::Stay;
         }
+        self.launched = (!secret).then(|| Entry { argv: argv.clone(), dir: dir.clone() });
         Outcome::Do(ClientMsg::Spawn(SpawnSpec { argv, cwd: Some(dir), name: None, split: self.split, env: crate::cli::environment() }))
     }
 
+    fn click(&mut self, x: u16, y: u16) -> Outcome {
+        self.fresh = false;
+        let hit = self.zones.iter().find(|z| z.0.contains(x, y)).map(|z| (z.1, x + 3 >= z.0.x + z.0.w));
+        if self.browsing.is_some() {
+            match hit {
+                _ if std::mem::take(&mut self.wiping) => {}
+                Some((i, true)) => self.forget(i),
+                Some((i, false)) => self.recall(i),
+                None => {}
+            }
+        } else if self.button.contains(x, y) {
+            self.open_history();
+        } else if let Some((row, _)) = hit {
+            self.go(row);
+            if row < self.presets.len() {
+                return self.start();
+            }
+        }
+        Outcome::Stay
+    }
+
+    fn choose(&mut self, argv: &[String]) {
+        let preset = self.presets.iter().position(|p| p.argv == argv);
+        self.row = preset.unwrap_or(self.presets.len());
+        self.chosen = self.row;
+        self.command = if preset.is_some() { Field::default() } else { Field::new(&join_command(argv)) };
+    }
+
+    fn open_history(&mut self) {
+        self.turn((!self.history.entries().is_empty()).then_some(0));
+    }
+
+    /// Opens, changes or leaves the history. Until that is drawn, a click must not hit what
+    /// was there before.
+    fn turn(&mut self, browsing: Option<usize>) {
+        self.browsing = browsing;
+        self.zones.clear();
+        self.button = Rect::default();
+    }
+
+    /// A key while the history is open.
+    fn browse(&mut self, e: &KeyEvent) -> Outcome {
+        self.error.clear();
+        let (at, n) = (self.browsing.unwrap_or(0), self.history.entries().len().max(1));
+        if std::mem::take(&mut self.wiping) {
+            if matches!(e.code, KeyCode::Char('y' | 'Y')) {
+                let done = self.history.clear();
+                self.forgotten(done);
+            }
+            return Outcome::Stay;
+        }
+        match e.code {
+            KeyCode::Esc => self.turn(None),
+            KeyCode::Enter => self.recall(at),
+            KeyCode::Up | KeyCode::BackTab => self.turn(Some((at + n - 1) % n)),
+            KeyCode::Down | KeyCode::Tab => self.turn(Some((at + 1) % n)),
+            KeyCode::Delete if e.modifiers.contains(KeyModifiers::SHIFT) => self.wiping = true,
+            KeyCode::Delete | KeyCode::Backspace => self.forget(at),
+            _ => {}
+        }
+        Outcome::Stay
+    }
+
+    fn recall(&mut self, i: usize) {
+        if let Some(e) = self.history.entries().get(i).cloned() {
+            self.dir = Field::new(&e.dir.to_string_lossy());
+            self.choose(&e.argv);
+        }
+        self.turn(None);
+    }
+
+    fn forget(&mut self, i: usize) {
+        if let Some(e) = self.history.entries().get(i).cloned() {
+            let done = self.history.remove(&e);
+            self.forgotten(done);
+        }
+    }
+
+    fn forgotten(&mut self, done: std::io::Result<()>) {
+        if let Err(e) = done {
+            self.error = e.to_string();
+        }
+        let n = self.history.entries().len();
+        self.turn(self.browsing.filter(|_| n > 0).map(|at| at.min(n - 1)));
+    }
+
+    fn draw_history(&mut self, b: &mut Buffer, plain: Style, at: usize) {
+        let h = (self.history.entries().len() as u16 + 5).min(b.h.saturating_sub(2)).max(6);
+        let r = panel(b, 100.min(b.w.saturating_sub(4)), h, tr("STARTED BEFORE", "起動履歴"), theme::CYAN);
+        self.frame = r;
+        self.zones.clear();
+        let (x, w) = (r.x as i32 + 3, r.w.saturating_sub(6) as usize);
+        let room = r.h.saturating_sub(5) as usize;
+        let first = at.saturating_sub(room.saturating_sub(1));
+        for (i, e) in self.history.entries().iter().enumerate().skip(first).take(room) {
+            let y = r.y as i32 + 2 + (i - first) as i32;
+            let ground = Style { bg: if i == at { Color::Rgb(34, 50, 84) } else { PANEL }, ..plain };
+            let what = match self.presets.iter().find(|p| p.argv == e.argv) {
+                Some(p) => p.name.clone(),
+                None => join_command(&e.argv),
+            };
+            let dir = crate::paths::short(&e.dir);
+            let half = w / 2;
+            b.text(x, y, &" ".repeat(w), ground);
+            b.text(x, y, &fit(&format!(" {what}"), half), Style { attrs: attr::BOLD, ..ground });
+            b.text(x + half as i32 + 1, y, &fit_end(&dir, w.saturating_sub(half + 5)), Style { fg: HINT.fg, ..ground });
+            b.text(x + w as i32 - 2, y, "x", Style { fg: HINT.fg, ..ground });
+            self.zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, i));
+        }
+        let alarm = Style { fg: rgb(theme::RED), attrs: attr::BOLD, ..plain };
+        let (hint, style) = match () {
+            _ if self.wiping => (tr("remove them all?   y yes   n no", "すべて削除しますか？   y はい   n いいえ"), alarm),
+            _ if !self.error.is_empty() => (self.error.as_str(), alarm),
+            _ => (tr("enter choose   del remove   shift+del remove all   esc back", "enter 選択   del 削除   shift+del すべて削除   esc 戻る"), HINT),
+        };
+        b.text(x, (r.y + r.h) as i32 - 2, &fit(hint, w), style);
+    }
+
     fn draw(&mut self, b: &mut Buffer, plain: Style) -> Option<Cursor> {
+        if let Some(at) = self.browsing {
+            self.draw_history(b, plain, at);
+            return None;
+        }
         let title = match self.split {
             None => tr("NEW AGENT", "エージェントを起動"),
             Some((_, Dir::Right)) => tr("SPLIT SIDE BY SIDE", "左右に分割"),
@@ -480,7 +660,13 @@ impl Launcher {
         self.zones.clear();
         let (x, w) = (r.x as i32 + 3, r.w.saturating_sub(6) as usize);
         let mut at = None;
-        let row_style = |on: bool| if on { Style { fg: Color::Rgb(8, 12, 22), bg: rgb(theme::CYAN), attrs: attr::BOLD } } else { plain };
+        // While the directory is edited, what it is for stays marked.
+        let chosen = (self.row > n).then_some(self.chosen);
+        let row_style = |i: usize| match i {
+            _ if self.row == i => Style { fg: Color::Rgb(8, 12, 22), bg: rgb(theme::CYAN), attrs: attr::BOLD },
+            _ if chosen == Some(i) => Style { fg: rgb(theme::CYAN), attrs: attr::BOLD, ..plain },
+            _ => plain,
+        };
         let inside = |y: i32| y > r.y as i32 && y < (r.y + r.h) as i32 - 1;
         for (i, p) in self.presets.iter().enumerate() {
             let y = r.y as i32 + 2 + i as i32;
@@ -489,18 +675,25 @@ impl Launcher {
             }
             let note = if p.installed { "" } else { tr("  (not found on PATH)", "  （PATH にありません）") };
             let s = format!(" {}  {}{note}", i + 1, p.name);
-            b.text(x, y, &" ".repeat(w), row_style(self.row == i));
-            b.text(x, y, &fit(&s, w), row_style(self.row == i));
+            b.text(x, y, &" ".repeat(w), row_style(i));
+            b.text(x, y, &fit(&s, w), row_style(i));
             self.zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, i));
         }
+        self.button = Rect::default();
         for (i, label, field) in [(n, tr("command", "コマンド"), &self.command), (n + 1, tr("directory", "フォルダ"), &self.dir)] {
             let y = r.y as i32 + 3 + i as i32;
             if !inside(y) {
                 break;
             }
             let on = self.row == i;
-            b.text(x, y, &fit(label, w), Style { fg: rgb(if on { theme::CYAN } else { theme::SLATE }), ..plain });
-            let cx = field.draw(b, x + 11, y, w.saturating_sub(11), FIELD);
+            b.text(x, y, &fit(label, w), Style { fg: rgb(if on || chosen == Some(i) { theme::CYAN } else { theme::SLATE }), ..plain });
+            let mut room = w.saturating_sub(11);
+            if i == n && !self.history.entries().is_empty() && room > 20 {
+                room -= 9;
+                self.button = Rect { x: x as u16 + 12 + room as u16, y: y as u16, w: 8, h: 1 };
+                b.text(self.button.x as i32, y, "ctrl+r ▾", HINT);
+            }
+            let cx = field.draw(b, x + 11, y, room, FIELD);
             self.zones.push((Rect { x: x as u16, y: y as u16, w: w as u16, h: 1 }, i));
             if on {
                 at = cursor(b, cx, y);
@@ -578,6 +771,26 @@ pub fn split_command(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Shortens a path at its beginning: the end is what tells folders apart.
+fn fit_end(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.into();
+    }
+    let mut rest = s.chars();
+    while width(rest.as_str()) + 1 > w && rest.next().is_some() {}
+    format!("…{}", rest.as_str())
+}
+
+/// The command line that `split_command` takes apart like this.
+fn join_command(argv: &[String]) -> String {
+    let special = |c: char| c.is_whitespace() || matches!(c, '"' | '\'') || (c == '\\' && !cfg!(windows));
+    let quoted = |w: &String| match w.is_empty() || w.contains(special) {
+        true => format!("'{}'", w.replace('\'', r#"'"'"'"#)),
+        false => w.clone(),
+    };
+    argv.iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,7 +802,236 @@ mod tests {
     }
 
     fn launch(dir: &std::path::Path) -> Dialog {
-        Dialog::launch(&Config::default(), dir.to_path_buf(), None)
+        Dialog::launch(&Config::default(), dir.to_path_buf(), None, History::default())
+    }
+
+    /// What was started before, the last one first, each in a folder of that name.
+    fn remembered(root: &Path, all: &[(&[&str], &str)]) -> History {
+        let mut h = History::load(root);
+        for (argv, dir) in all.iter().rev() {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            h.add(Entry { argv: argv.iter().map(|s| s.to_string()).collect(), dir: root.join(dir) }).unwrap();
+        }
+        h
+    }
+
+    fn started(o: Outcome) -> (Vec<String>, String) {
+        let s = spec(o);
+        (s.argv, s.cwd.unwrap().file_name().unwrap().to_string_lossy().into_owned())
+    }
+
+    fn what(argv: &[&str], dir: &str) -> (Vec<String>, String) {
+        (argv.iter().map(|s| s.to_string()).collect(), dir.into())
+    }
+
+    fn with(d: &mut Dialog, code: KeyCode, m: KeyModifiers) -> Outcome {
+        d.key(&KeyEvent::new(code, m))
+    }
+
+    /// Draws the dialog and finds a text in it.
+    fn find(d: &mut Dialog, text: &str) -> Option<(u16, u16)> {
+        let mut b = Buffer::new(100, 30);
+        d.draw(&mut b);
+        (0..30).find_map(|y| {
+            let row: String = (0..100).map(|x| b.get(x, y).ch).filter(|c| *c != '\0').collect();
+            row.contains(text).then(|| (0..100).find(|x| (*x..100).map(|x| b.get(x, y).ch).filter(|c| *c != '\0').collect::<String>().starts_with(text)).unwrap()).map(|x| (x, y))
+        })
+    }
+
+    #[test]
+    fn a_new_agent_begins_with_the_last_one() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let open = |all: &[(&[&str], &str)], split| {
+            let _ = std::fs::remove_file(root.join("launches.json"));
+            Dialog::launch(&Config::default(), root.to_path_buf(), split, remembered(root, all))
+        };
+        let here = root.file_name().unwrap().to_str().unwrap();
+        let last: &[(&[&str], &str)] = &[(&["codex"], "shop"), (&["claude"], "api")];
+        assert_eq!(started(press(&mut open(last, None), KeyCode::Enter)), what(&["codex"], "shop"));
+        assert_eq!(started(press(&mut open(last, None), KeyCode::Char('1'))), what(&["claude"], "shop"), "digits go on working");
+        assert_eq!(started(press(&mut open(last, Some((1, Dir::Right))), KeyCode::Enter)), what(&["claude"], here), "a split stays where it is");
+        // The same one somewhere else.
+        let mut d = open(last, None);
+        press(&mut d, KeyCode::Tab);
+        with(&mut d, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        "api".chars().for_each(|c| drop(press(&mut d, KeyCode::Char(c))));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["codex"], "api"));
+        // A command line comes back as one, to be edited.
+        let typed: &[(&[&str], &str)] = &[(&["npm", "run dev"], "shop")];
+        let mut d = open(typed, None);
+        press(&mut d, KeyCode::Char('!'));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "run dev!"], "shop"));
+        // A digit still chooses at once, until something has been edited.
+        assert_eq!(started(press(&mut open(typed, None), KeyCode::Char('2'))), what(&["codex"], "shop"));
+        let mut d = open(typed, None);
+        press(&mut d, KeyCode::End);
+        press(&mut d, KeyCode::Char('2'));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "run dev2"], "shop"));
+        let mut d = open(typed, None);
+        d.paste(" x");
+        press(&mut d, KeyCode::Char('2'));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "run dev", "x2"], "shop"));
+        let mut d = open(typed, None);
+        press(&mut d, KeyCode::Char('9'));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "run dev9"], "shop"), "there is no ninth");
+        // Its folder is gone.
+        let mut d = open(typed, None);
+        assert!(find(&mut d, "shop").is_some());
+        std::fs::remove_dir(root.join("shop")).unwrap();
+        let mut d = Dialog::launch(&Config::default(), root.to_path_buf(), None, History::load(root));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "run dev"], here));
+    }
+
+    #[test]
+    fn the_history_is_used_by_keys() {
+        let t = tempfile::tempdir().unwrap();
+        let all: &[(&[&str], &str)] = &[(&["claude"], "a"), (&["npm", "test"], "b"), (&[], "c"), (&["codex"], "d")];
+        let mut d = Dialog::launch(&Config::default(), t.path().to_path_buf(), None, remembered(t.path(), all));
+        let left = || History::load(t.path()).entries().iter().map(|e| e.dir.file_name().unwrap().to_string_lossy().into_owned()).collect::<String>();
+        let open = |d: &mut Dialog| with(d, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        open(&mut d);
+        press(&mut d, KeyCode::Down);
+        assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Stay, "it can still be edited");
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["npm", "test"], "b"));
+        // Back to the dialog, not out of it.
+        open(&mut d);
+        assert_eq!(press(&mut d, KeyCode::Esc), Outcome::Stay);
+        assert_eq!(press(&mut d, KeyCode::Esc), Outcome::Close);
+        open(&mut d);
+        press(&mut d, KeyCode::Up);
+        press(&mut d, KeyCode::Delete);
+        assert_eq!(left(), "abc");
+        press(&mut d, KeyCode::Up);
+        press(&mut d, KeyCode::Backspace);
+        assert_eq!(left(), "ac");
+        // All of them only after a yes.
+        for (answer, kept) in [(KeyCode::Char('n'), "ac"), (KeyCode::Enter, "ac"), (KeyCode::Char('y'), "")] {
+            with(&mut d, KeyCode::Delete, KeyModifiers::SHIFT);
+            assert_eq!(press(&mut d, answer), Outcome::Stay);
+            assert_eq!(left(), kept, "{answer:?}");
+        }
+        assert!(find(&mut d, "ctrl+r").is_none(), "nothing to open");
+        open(&mut d);
+        assert_eq!(press(&mut d, KeyCode::Esc), Outcome::Close);
+    }
+
+    #[test]
+    fn the_history_is_used_by_mouse() {
+        let t = tempfile::tempdir().unwrap();
+        let all: &[(&[&str], &str)] = &[(&["claude"], "first"), (&["npm", "test"], "second"), (&["make"], "third")];
+        let mut d = Dialog::launch(&Config::default(), t.path().to_path_buf(), None, remembered(t.path(), all));
+        let click = |d: &mut Dialog, text: &str| {
+            let (x, y) = find(d, text).unwrap_or_else(|| panic!("no {text}"));
+            assert_eq!(d.click(x, y), Outcome::Stay);
+            (x, y)
+        };
+        click(&mut d, "▾");
+        let (_, y) = find(&mut d, "npm test").unwrap();
+        let right = (0..100).rev().find(|x| matches!(&d, Dialog::Launch(l) if l.zones[1].0.contains(*x, y))).unwrap();
+        // Twice, as by a nervous finger: what moves up is not hit.
+        d.click(right - 1, y);
+        d.click(right - 1, y);
+        assert_eq!(History::load(t.path()).entries().len(), 2);
+        click(&mut d, "make");
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["make"], "third"));
+    }
+
+    #[test]
+    fn the_wheel_reaches_what_does_not_fit() {
+        let t = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..40).map(|i| format!("no{i}.")).collect();
+        let argv: Vec<[&str; 1]> = names.iter().map(|n| [n.as_str()]).collect();
+        let all: Vec<(&[&str], &str)> = argv.iter().map(|a| (&a[..], "a")).collect();
+        let mut d = Dialog::launch(&Config::default(), t.path().into(), None, remembered(t.path(), &all));
+        d.wheel(true);
+        assert!(find(&mut d, "▾").is_some(), "only the history moves");
+        with(&mut d, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(find(&mut d, "no39.").is_none());
+        (0..20).for_each(|_| d.wheel(true));
+        let (x, y) = find(&mut d, "no39.").unwrap();
+        (0..20).for_each(|_| d.wheel(false));
+        assert!(find(&mut d, "no0.").is_some());
+        (0..20).for_each(|_| d.wheel(true));
+        find(&mut d, "no39.");
+        d.click(x, y);
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["no39."], "a"));
+    }
+
+    fn zone(d: &mut Dialog, row: usize) -> Rect {
+        d.draw(&mut Buffer::new(100, 30));
+        let Dialog::Launch(l) = d else { panic!() };
+        l.zones[row].0
+    }
+
+    #[test]
+    fn the_folder_starts_what_was_chosen_last_however_it_is_reached() {
+        let t = tempfile::tempdir().unwrap();
+        let here = t.path().file_name().unwrap().to_str().unwrap();
+        let mut d = launch(t.path());
+        press(&mut d, KeyCode::Down);
+        let dir = zone(&mut d, 4);
+        d.click(dir.x, dir.y);
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["codex"], here), "by mouse");
+        let mut d = Dialog::launch(&Config::default(), t.path().into(), None, remembered(t.path(), &[(&["codex"], "a")]));
+        press(&mut d, KeyCode::Up);
+        press(&mut d, KeyCode::Up);
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["claude"], "a"), "by arrows");
+        let mut d = launch(t.path());
+        (0..4).for_each(|_| drop(press(&mut d, KeyCode::Down)));
+        assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Stay, "past an empty command line");
+    }
+
+    #[test]
+    fn a_click_does_not_hit_what_is_no_longer_there() {
+        let t = tempfile::tempdir().unwrap();
+        let all: &[(&[&str], &str)] = &[(&["a"], "a"), (&["b"], "b"), (&["c"], "c"), (&["d"], "d"), (&["e"], "e")];
+        let mut d = Dialog::launch(&Config::default(), t.path().into(), None, remembered(t.path(), all));
+        let (x, y) = find(&mut d, "▾").unwrap();
+        d.click(x, y);
+        d.click(x, y); // before the history is drawn
+        assert_eq!(History::load(t.path()).entries().len(), 5);
+        let row = zone(&mut d, 1);
+        for back in [KeyCode::Esc, KeyCode::Enter] {
+            press(&mut d, back);
+            assert_eq!(d.click(row.x, row.y), Outcome::Stay, "{back:?}");
+            with(&mut d, KeyCode::Char('r'), KeyModifiers::CONTROL);
+            zone(&mut d, 1);
+        }
+    }
+
+    #[test]
+    fn a_shell_can_be_started_again_without_its_preset() {
+        let t = tempfile::tempdir().unwrap();
+        let config = Config::parse("[[agents]]\nname = \"Gemini\"\ncommand = [\"gemini\"]\n").unwrap();
+        let mut d = Dialog::launch(&config, t.path().into(), None, remembered(t.path(), &[(&[], "a")]));
+        assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&[], "a"));
+    }
+
+    #[test]
+    fn a_blank_in_front_keeps_it_out_of_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        for (typed, kept) in [("deploy --key 1", true), (" deploy --key 1", false), ("\u{3000}deploy --key 1", false)] {
+            let mut d = launch(dir.path());
+            (0..3).for_each(|_| drop(press(&mut d, KeyCode::Down)));
+            assert!(d.launched().is_none());
+            typed.chars().for_each(|c| drop(press(&mut d, KeyCode::Char(c))));
+            assert_eq!(spec(press(&mut d, KeyCode::Enter)).argv, ["deploy", "--key", "1"]);
+            assert_eq!(d.launched().is_some(), kept, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end() {
+        for (s, w, short) in [("/a/b", 4, "/a/b"), ("/long/shop", 6, "…/shop"), ("/仕事/店", 4, "…/店")] {
+            assert_eq!(fit_end(s, w), short);
+        }
+    }
+
+    #[test]
+    fn a_joined_command_splits_into_the_same() {
+        let argv: Vec<String> = ["", "plain", "two words", "it's", r#"say "hi" it's"#, r"C:\x y\z", r"back\slash", "日本 語"].map(String::from).to_vec();
+        assert_eq!(split_command(&join_command(&argv)), Ok(argv));
     }
 
     fn spec(o: Outcome) -> SpawnSpec {

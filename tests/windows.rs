@@ -126,6 +126,66 @@ fn everything_comes_back_after_a_stop() {
     t.wait("both halves", |l| l[0].contains("left") && l.iter().any(|x| x.contains('│')));
 }
 
+#[test]
+fn what_was_started_can_be_started_again() {
+    let mut s = server("off");
+    let t = Terminal::open(&s, 110, 32);
+    t.wait_text("AGENTS 0");
+    t.keys("n");
+    t.wait_text("Claude Code");
+    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("cmd.exe /k echo in%RANDOM:~0,0%side");
+    t.wait_text("0%side");
+    t.keys("\r");
+    t.wait_inside("inside");
+    t.keys(&format!("{PREFIX} "));
+    t.wait_text("AGENTS 1");
+    // What does not start is not remembered.
+    t.keys("n");
+    t.wait_text("0%side");
+    t.keys("\x15no-such-program");
+    t.wait_text("no-such-program");
+    t.keys("\r");
+    t.wait_gone("ctrl+r");
+    t.wait_text("no-such-program"); // says so
+    t.keys("n");
+    t.wait_text("0%side");
+    t.keys("\x1b");
+    t.wait_gone("ctrl+r");
+    assert!(s.cli(&["stop", "--forget"]).status.success());
+    s.child.take().unwrap().wait().unwrap();
+    s.begin();
+    let t = Terminal::open(&s, 110, 32);
+    t.wait_text("AGENTS 0");
+    t.keys("n");
+    t.wait_text("0%side");
+    t.keys("\r");
+    t.wait_inside("inside");
+}
+
+#[test]
+fn two_starts_at_once_are_told_apart() {
+    let s = server("off");
+    let t = Terminal::open(&s, 110, 32);
+    t.wait_text("AGENTS 0");
+    let (x, y) = t.find("n new").unwrap();
+    t.keys("n");
+    t.wait_text("Claude Code");
+    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("cmd.exe /k rem");
+    t.wait_text("/k rem");
+    // The second one is asked for, by mouse, before the first one is there.
+    t.keys("\r");
+    t.click(x, y);
+    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("no-such-program");
+    t.keys("\r");
+    t.wait("the second one to fail", |l| l.iter().any(|x| x.contains("no-such-program")) && !l.iter().any(|x| x.contains("esc cancel")));
+    std::thread::sleep(Duration::from_millis(500));
+    let kept = std::fs::read_to_string(s.path().join("launches.json")).unwrap();
+    assert!(kept.contains("/k") && !kept.contains("no-such-program"), "{kept}");
+}
+
 /// FLOW with agents that only pretend. Needs `cargo build --workspace` and the path of the
 /// resulting actor.exe in SNG_ACTOR; without that there is nothing to do here.
 #[test]
