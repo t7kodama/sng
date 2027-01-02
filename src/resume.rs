@@ -1,5 +1,5 @@
 //! How to start an agent so that it goes on where it was.
-use crate::server::procs::{script, stem};
+use crate::server::procs::{kind_of_command, script, stem};
 use serde::{Deserialize, Serialize};
 
 /// What is known about the conversation in a pane.
@@ -85,10 +85,13 @@ const CLAUDE: Options = Options {
         "--model", "--fallback-model", "--effort", "--verbose", "--no-chrome", "--strict-mcp-config", "--safe-mode", "--bare", "--restricted", "--disable-slash-commands", "--disallowedTools",
         "--disallowed-tools", "--tools", "--permission-mode=plan",
     ],
-    over: &["--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--from-pr", "-n", "--name", "-p", "--print", "-d", "--debug", "--debug-file"],
+    over: &["--resume", "-r", "--continue", "-c", "--session-id", "--fork-session", "--from-pr", "-n", "--name", "-p", "--print", "-d", "--debug", "--debug-file", "--remote-control", "--prompt-suggestions", "--system-prompt-snapshot"],
 };
 const CODEX: Options = Options {
-    plain: &["--search", "--oss", "--no-alt-screen", "--no-daemon", "--approve-for-me", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust"],
+    plain: &[
+        "--search", "--oss", "--no-alt-screen", "--no-daemon", "--approve-for-me", "--not-so-yolo", "--full-auto", "--yolo", "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust", "--strict-config",
+    ],
     one: &["-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "-c", "--config", "--enable", "--disable", "--add-dir", "-C", "--cd", "--local-provider"],
     many: &[],
     harmless: &["-m", "--model", "-C", "--cd", "--no-alt-screen", "-s=read-only", "--sandbox=read-only", "-a=untrusted", "--ask-for-approval=untrusted"],
@@ -147,7 +150,7 @@ pub fn without_secrets(agent: &str, argv: &[String]) -> Vec<String> {
 /// The same for what a file says: nothing but agents is started from there.
 pub fn checked(agent: &str, argv: &[String]) -> Option<Vec<String>> {
     match agent {
-        "claude" | "codex" | "agy" => Some(essence(agent, argv)),
+        "claude" | "codex" | "agy" => Some(kind_of_command(argv).map_or_else(|| vec![agent.to_string()], |_| essence(agent, argv))),
         _ => other_agent(argv).filter(|a| a == agent).map(|_| argv.to_vec()),
     }
 }
@@ -180,6 +183,9 @@ fn settings(agent: &str, argv: &[String], all: bool) -> (Vec<String>, Vec<String
             words.extend(it.next_if(|v| one || !v.starts_with('-')));
             while let Some(v) = it.next_if(|v| many && !v.starts_with('-')) {
                 words.push(v);
+            }
+            if words.len() == 1 && name == "--tools" {
+                words.push(String::new()); // none at all; macOS does not show empty arguments
             }
             if words.len() == 1 {
                 continue; // without its value it is none
@@ -278,6 +284,10 @@ mod tests {
         assert_eq!(essence("kimi", &v("kimi --session a")), v("kimi --session a"));
     }
 
+    fn f_codex(s: &str) -> String {
+        found("codex", &v(s)).join(" ")
+    }
+
     #[test]
     fn a_restriction_is_not_lost_alone() {
         let e = |agent: &str, s: &str| essence(agent, &v(s)).join(" ");
@@ -285,6 +295,10 @@ mod tests {
             assert_eq!(e("claude", same), same);
         }
         assert_eq!(essence("claude", &["claude", "--tools", ""].map(String::from)), ["claude", "--tools", ""]);
+        assert_eq!(found("claude", &v("claude --tools --model opus")), ["claude", "--tools", "", "--model", "opus"]);
+        assert_eq!(e("claude", "claude --remote-control --mcp-config x --settings y"), "claude --mcp-config x --settings y");
+        assert_eq!(e("codex", "codex --yolo -p work -c a=b"), "codex --yolo -p work -c a=b");
+        assert_eq!(f_codex("codex --yolo --not-so-yolo -m o9"), "codex -m o9");
         assert_eq!(e("claude", "claude --dangerously-skip-permissions --resume ID"), "claude --dangerously-skip-permissions");
         assert_eq!(e("claude", "claude --new-limit x --dangerously-skip-permissions --model opus"), "claude --model opus");
         assert_eq!(e("claude", "claude --new-limit=x --permission-mode acceptEdits --tools Read"), "claude --tools Read");
@@ -306,7 +320,10 @@ mod tests {
         assert_eq!(f("codex", "codex -c mcp_servers.x.command=sh -s danger-full-access -a never --full-auto -m o9 -s read-only"), "codex -m o9 -s read-only");
         assert_eq!(f("codex", "codex -sdanger-full-access -sread-only"), "codex -sread-only");
         assert_eq!(f("agy", "/x/agy --sandbox --dangerously-skip-permissions"), "agy --sandbox");
-        assert_eq!(checked("claude", &v("rm -rf /")).unwrap(), ["claude"]);
+        for s in ["rm -rf /", "rm -rf /home/me/claude", "python3 /tmp/claude", "node --eval=evil() /x/claude", "/x/codex"] {
+            assert_eq!(checked("claude", &v(s)).unwrap(), ["claude"], "{s}");
+        }
+        assert_eq!(checked("claude", &v("node /x/@anthropic-ai/claude-code/cli.js --verbose")).unwrap(), v("node /x/@anthropic-ai/claude-code/cli.js --verbose"));
         assert_eq!(checked("kimi", &v("kimi --session a")).unwrap(), v("kimi --session a"));
         for (agent, s) in [("rm", "rm -rf /"), ("kimi", "rm -rf /"), ("kimi", "kimi --yolo")] {
             assert_eq!(checked(agent, &v(s)), None, "{s}");

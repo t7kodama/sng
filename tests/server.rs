@@ -421,7 +421,7 @@ fn finisher(s: &Server) -> std::path::PathBuf {
         r#"busy() { printf '\033]0;\342\240\202 job\007'; }
 rest() { printf '\033]0;\342\234\263 job\007'; }
 fire() { printf '%s' "$1" | "$SNG_BIN" hook; }
-printf '\033[?2004h'; rest
+printf '\033[?2004h────────────\n❯ \n────────────\n'; rest
 while read x; do
   busy; sleep 0.3
   case "$x" in

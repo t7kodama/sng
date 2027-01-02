@@ -381,6 +381,10 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         assert_eq!(c(include_str!("../../tests/screens/claude-working.txt")), Some(Status::Working));
         assert_eq!(c(include_str!("../../tests/screens/claude-permission.txt")), Some(Status::Blocked));
         assert_eq!(claude("", include_str!("../../tests/screens/claude-trust.txt")), Some(Status::Blocked));
+        // An input line is found without the title, which stays the same in some dialogs.
+        assert_eq!(claude("", include_str!("../../tests/screens/claude-idle.txt")), Some(Status::Idle));
+        assert!(matches!(claude("", include_str!("../../tests/screens/claude-working.txt")), Some(Status::Working | Status::Idle)));
+        assert_eq!(claude("", "─────\n Allow it?\n ❯ 1. Yes\n   2. No\n Enter to accept · Esc to go back"), None);
         // With a title that gives nothing away, the screen has to do.
         let x = |s| codex("proj", s);
         assert_eq!(x(include_str!("../../tests/screens/codex-idle.txt")), Some(Status::Idle));

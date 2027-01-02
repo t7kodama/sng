@@ -37,6 +37,7 @@ impl Scanner {
     pub fn scan(&mut self, roots: &[(PaneId, u32)]) -> HashMap<PaneId, Usage> {
         let what = ProcessRefreshKind::nothing().with_cpu().with_memory().with_cmd(UpdateKind::OnlyIfNotSet).with_cwd(UpdateKind::Always).without_tasks();
         self.sys.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+        self.look_again(&roots.iter().map(|r| Pid::from_u32(r.1)).collect::<Vec<_>>());
         let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
         for (pid, p) in self.sys.processes() {
             if let Some(parent) = p.parent() {
@@ -93,11 +94,7 @@ impl Scanner {
             above.push(parent);
             pid = parent;
         }
-        // A script may have become something else since we first saw it.
-        let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).without_tasks();
-        if !above.is_empty() {
-            self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&above), false, what);
-        }
+        self.look_again(&above);
         let shell = |pid: &Pid| {
             self.sys.process(*pid).is_some_and(|p| match p.cmd().first() {
                 Some(program) => is_shell(&program.to_string_lossy()),
@@ -105,6 +102,15 @@ impl Scanner {
             })
         };
         !above.iter().all(shell)
+    }
+
+    /// On Unix a process can become another program, as `sh -c claude` does, and the command line
+    /// is not read a second time by itself.
+    fn look_again(&mut self, pids: &[Pid]) {
+        if cfg!(unix) && !pids.is_empty() {
+            let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).without_tasks();
+            self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(pids), false, what);
+        }
     }
 }
 
@@ -118,7 +124,7 @@ pub fn is_shell(program: &str) -> bool {
 pub fn script(argv: &[String]) -> Option<usize> {
     let shell = is_shell(argv.first()?);
     let at = argv.iter().skip(1).position(|a| !a.starts_with('-'))? + 1;
-    let code = |a: &String| if shell { !a.starts_with("--") && a.contains('c') } else { ["-c", "-e", "--eval", "-p", "--print", "-pe"].contains(&a.as_str()) };
+    let code = |a: &String| if shell { !a.starts_with("--") && a.contains('c') } else { ["-c", "-e", "--eval", "-p", "--print", "-pe"].contains(&a.split('=').next().unwrap_or_default()) };
     (!argv[1..at].iter().any(code)).then_some(at)
 }
 
@@ -186,6 +192,23 @@ mod tests {
         assert_eq!(kind(&["bash", "/home/me/claude/build.sh"]), None);
         assert_eq!(kind(&["grep", "-r", "codex", "/home/me/claude"]), None);
         assert_eq!(kind(&[]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_becomes_an_agent_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/sleep", &agent).unwrap();
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 1; exec \"$0\" 20"]).arg(&agent).spawn().unwrap();
+        let mut s = Scanner::default();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(s.scan(&[(1, child.id())])[&1].kind, None);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let usage = s.scan(&[(1, child.id())]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!((usage[&1].kind.clone(), usage[&1].wrapped), (Some(Kind::Claude), false));
     }
 
     #[cfg(unix)]

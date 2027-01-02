@@ -307,6 +307,15 @@ fn typed(d: &Den, c: &mut Client, folder: &str, command: &str) -> PaneId {
     p
 }
 
+/// What the server says it could not bring back.
+fn complaint(c: &mut Client) -> String {
+    loop {
+        if let ServerMsg::Error(e) = c.recv() {
+            return e;
+        }
+    }
+}
+
 /// Stops the server and starts it with our claude in its PATH.
 fn reopen(d: &mut Den) -> Client {
     d.s.cli(&["stop"]);
@@ -332,6 +341,21 @@ fn what_was_typed_into_a_shell_comes_back_without_its_powers() {
 }
 
 #[test]
+fn an_agent_only_the_shell_knows_leaves_a_shell() {
+    let mut d = Den::new("");
+    let mut c = d.s.client();
+    typed(&d, &mut c, "alias", "claude");
+    d.wait_saved("\"inside\": true");
+    std::fs::rename(d.s.path().join("claude"), d.s.path().join("elsewhere")).unwrap();
+    let mut c = reopen(&mut d);
+    let said = complaint(&mut c);
+    assert!(said.contains("claude:alias"), "{said}");
+    c.send(ClientMsg::List);
+    while !matches!(c.recv(), ServerMsg::State(_)) {}
+    assert_eq!(c.state.panes.iter().map(|p| &p.kind).collect::<Vec<_>>(), [&Kind::Other]);
+}
+
+#[test]
 fn nobody_comes_back_without_their_sandbox() {
     let mut d = Den::new("");
     let mut c = d.s.client();
@@ -344,16 +368,12 @@ fn nobody_comes_back_without_their_sandbox() {
     let outer = c.spawn_spec(SpawnSpec { argv, cwd: Some(cwd), env, ..Default::default() });
     c.until("a claude", |c| c.pane(outer).is_some_and(|p| p.kind == Kind::Claude));
     let start = Instant::now();
-    while d.saved().matches("\"wrapped\": true").count() != 2 {
+    while d.saved().matches("\"inside\": true").count() != 2 {
         assert!(start.elapsed() < Duration::from_secs(6), "{}", d.saved());
         std::thread::sleep(Duration::from_millis(20));
     }
     let mut c = reopen(&mut d);
-    let said = loop {
-        if let ServerMsg::Error(e) = c.recv() {
-            break e;
-        }
-    };
+    let said = complaint(&mut c);
     assert!(said.contains("inner") && said.contains("outer"), "{said}");
     c.send(ClientMsg::List);
     while !matches!(c.recv(), ServerMsg::State(_)) {}

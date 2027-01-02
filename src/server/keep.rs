@@ -125,7 +125,7 @@ impl Slot {
             id: self.info.id,
             name: (!self.auto_name).then(|| self.info.name.clone()),
             cwd: if own && agent.is_some() { self.launch.cwd.clone() } else { PathBuf::from(&self.info.cwd) },
-            wrapped: wrapped && agent.is_none(),
+            inside: !own || (wrapped && agent.is_none()),
             agent,
             argv: argv.unwrap_or_default(),
             talk: if wrapped { Conversation::None } else { self.talk.clone() },
@@ -197,13 +197,21 @@ fn revive(shared: &Arc<Shared>, tab: &Tab, all: &[Tab], trouble: &mut Vec<String
                 format!("{}:{folder}", p.agent.as_deref().unwrap_or("shell"))
             })
         };
-        match start_again(shared, p, all, place.map(|x| x.0)) {
+        let beside = place.map(|x| x.0);
+        let mut note = (p.inside && p.agent.is_none()).then(|| tr("its agent ran inside another command; start it yourself", "エージェントが別のコマンドの中で動いていたので、自分で起動してください").to_string());
+        let mut started = start_again(shared, p, all, beside);
+        // A shell may know commands that are not in our PATH, such as an alias.
+        if let (Err(e), true, true) = (&started, p.inside, p.agent.is_some()) {
+            note = Some(format!("{e:#}"));
+            started = start_again(shared, &saved::Pane { agent: None, ..p.clone() }, all, beside);
+        }
+        match started {
             Ok((pane, t)) => {
                 new.insert(id, pane);
                 place.get_or_insert((pane, t));
                 shared.core.lock().building = Some(t);
-                if p.wrapped {
-                    trouble.push(format!("{} ({})", who(), tr("its agent ran inside another command; start it yourself", "エージェントが別のコマンドの中で動いていたので、自分で起動してください")));
+                if let Some(note) = note {
+                    trouble.push(format!("{} ({note})", who()));
                 }
             }
             Err(e) => {
@@ -338,7 +346,7 @@ pub fn from_state(state: &State) -> Saved {
                 t => t,
             });
             let argv = agent.as_ref().map(|a| resume::essence(a, &p.argv)).unwrap_or_default();
-            saved::Pane { id: p.id, name: Some(p.name.clone()), cwd: PathBuf::from(&p.cwd), agent, argv, talk, left: Left::Quiet, process: None, tries: 0, wrapped }
+            saved::Pane { id: p.id, name: Some(p.name.clone()), cwd: PathBuf::from(&p.cwd), agent, argv, talk, left: Left::Quiet, process: None, tries: 0, inside: found }
         }).collect();
         let root = prune(&t.root, &|id| panes.iter().any(|p| p.id == id))?;
         Some(Tab { root, ..Tab::new(t, panes) })

@@ -660,9 +660,11 @@ impl Core {
         let slot = self.slots.get(&id)?;
         let noted = slot.tracker.status() == Status::Blocked || slot.hinted == Some(Status::Blocked);
         let emu = slot.pane.emulator();
-        let shown = detect::detect(&slot.info.kind, emu.title(), &emu.bottom_text());
-        // A screen that says nothing may be a dialog we do not know.
-        let free = !noted && matches!(shown, Some(Status::Idle | Status::Working));
+        let text = emu.bottom_text();
+        let asks = noted || detect::detect(&slot.info.kind, emu.title(), &text) == Some(Status::Blocked);
+        // A screen that shows neither work nor an input line may be a dialog we do not know. The
+        // title does not tell.
+        let free = !asks && matches!(detect::detect(&slot.info.kind, "", &text), Some(Status::Idle | Status::Working));
         drop(emu);
         (free && slot.info.exit_code.is_none()).then_some(slot)
     }
