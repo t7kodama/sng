@@ -67,10 +67,48 @@ fn runnable(path: &std::ffi::OsStr, program: &str) -> Option<PathBuf> {
     if program.contains(['/', '\\']) {
         return None;
     }
-    // shortcut: cmd.exe reads the arguments of a batch file once more. As on its own command line,
-    // `%OS%` is replaced, and `&` starts another command unless the argument has a blank and no
-    // `"`; escape them if an agent is ever started with such. portable-pty offers no way to.
     std::env::split_paths(path).flat_map(|dir| ["exe", "com", "cmd", "bat"].map(|e| dir.join(format!("{program}.{e}")))).find(|f| f.is_file())
+}
+
+/// The batch file that a program is, or that stands for it.
+#[cfg(windows)]
+fn batch(program: &std::ffi::OsStr) -> Option<PathBuf> {
+    let file = PathBuf::from(program);
+    match file.extension() {
+        Some(e) => (e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")).then_some(file),
+        None => ["cmd", "bat"].map(|e| file.with_extension(e)).into_iter().find(|f| f.is_file()),
+    }
+}
+
+/// Starts a batch file, and nothing that somebody has put into its arguments or the folder.
+#[cfg(windows)]
+fn run_batch(cmd: &mut CommandBuilder, file: &std::path::Path, launch: &Launch) -> Result<()> {
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if let Some(arg) = launch.argv[1..].iter().find(|a| is_command(a)).or(Some(&name).filter(|n| is_command(n) || n.contains(' '))) {
+        return Err(anyhow!(crate::lang::say!(
+            "{name} is a batch file, and Windows would run a part of this as a command: {arg}",
+            "{name} はバッチファイルなので、次の一部が Windows でコマンドとして実行されてしまいます: {arg}"
+        )));
+    }
+    // cmd.exe takes the quotes off a path with a blank, and off the arguments with it. So give it
+    // the name only, and let it look where the file is.
+    if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let path = cmd.get_env("PATH").unwrap_or_default().to_os_string();
+        cmd.env("PATH", std::env::join_paths(std::iter::once(launch.cwd.join(dir)).chain(std::env::split_paths(&path)))?);
+    }
+    let shell = cmd.get_env("ComSpec").unwrap_or("cmd.exe".as_ref()).to_os_string();
+    cmd.get_argv_mut().splice(..1, [shell, "/c".into(), name.into()]);
+    // By default the folder comes before the PATH, and it may be somebody else's repository.
+    cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    Ok(())
+}
+
+/// Whether cmd.exe, which reads the arguments of a batch file once more, would take a part of
+/// this one for a command. portable-pty puts it in quotes if it has a blank, but these do not
+/// help against `"`, `%` and line breaks, and there is no way to escape them.
+#[cfg(windows)]
+fn is_command(arg: &str) -> bool {
+    arg.contains(['"', '%', '\r', '\n']) || (!arg.contains([' ', '\t', '\x0b']) && arg.contains(['&', '|', '<', '>', '^']))
 }
 
 impl Pane {
@@ -96,6 +134,10 @@ impl Pane {
         #[cfg(windows)]
         if let Some(file) = cmd.get_env("PATH").and_then(|p| runnable(p, program)) {
             cmd.get_argv_mut()[0] = file.into();
+        }
+        #[cfg(windows)]
+        if let Some(file) = batch(&cmd.get_argv()[0]) {
+            run_batch(&mut cmd, &file, launch)?;
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -389,6 +431,39 @@ mod windows_tests {
         let env = std::env::vars().filter(|(k, _)| !k.eq_ignore_ascii_case("PATH")).chain([("PATH".into(), path)]).collect();
         let p = Pane::spawn(&Launch { argv: vec!["tool".into(), "this".into()], cwd: std::env::temp_dir(), env, cols: 60, rows: 8, scrollback: 100 }, |_| {}).unwrap();
         wait_for(&p, "started with this");
+    }
+
+    #[test]
+    fn a_batch_file_runs_nothing_but_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, repo) = (dir.path().join("with blank"), dir.path().join("repo"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        // Like a shim of npm, which starts a bare `node`.
+        std::fs::write(bin.join("tool.cmd"), "@echo got %*\r\n@helper\r\n@echo end\r\n").unwrap();
+        std::fs::write(repo.join("helper.cmd"), "@echo planted\r\n").unwrap();
+        let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap());
+        let env: Vec<_> = std::env::vars().filter(|(k, _)| !["PATH", "NODEFAULTCURRENTDIRECTORYINEXEPATH"].contains(&k.to_uppercase().as_str())).chain([("PATH".into(), path)]).collect();
+        let start = |program: &str, arg: &str| {
+            let argv = vec![program.to_string(), "--flag".into(), arg.to_string()];
+            Pane::spawn(&Launch { argv, cwd: repo.clone(), env: env.clone(), cols: 80, rows: 12, scrollback: 100 }, |_| {})
+        };
+        let full = bin.join("tool").display().to_string();
+        for program in ["tool", "tool.cmd", &full, &format!("{full}.CMD")] {
+            for bad in ["a&echo", "a|more", "a>b", "a^b", "x\" & echo", "50%", "one\ntwo"] {
+                assert!(start(program, bad).is_err(), "{program} {bad:?}");
+            }
+        }
+        for program in ["tool", "tool.cmd", &full, &format!("{full}.CMD")] {
+            for good in ["fix A & B | C > D!", r"C:\Users\me\x.json", "a;b,c=(d)", "it's"] {
+                let p = start(program, good).unwrap_or_else(|e| panic!("{program} {good:?}: {e}"));
+                wait_for(&p, "end");
+                let text = p.emulator().bottom_text().join("\n");
+                assert!(text.contains(good) && !text.contains("planted"), "{program} {good:?}: {text}");
+            }
+        }
+        // Programs read their arguments themselves.
+        assert!(spawn(&["cmd.exe", "/c", "echo a&exit 0"]).1.recv_timeout(Duration::from_secs(10)).is_ok());
     }
 
     #[test]
