@@ -133,7 +133,7 @@ fn what_was_started_can_be_started_again() {
     t.wait_text("AGENTS 0");
     t.keys("n");
     t.wait_text("Claude Code");
-    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("\x1b[B\x1b[B\x1b[B\x1b[B");
     t.keys("cmd.exe /k echo in%RANDOM:~0,0%side");
     t.wait_text("0%side");
     t.keys("\r");
@@ -171,13 +171,13 @@ fn two_starts_at_once_are_told_apart() {
     let (x, y) = t.find("n new").unwrap();
     t.keys("n");
     t.wait_text("Claude Code");
-    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("\x1b[B\x1b[B\x1b[B\x1b[B");
     t.keys("cmd.exe /k rem");
     t.wait_text("/k rem");
     // The second one is asked for, by mouse, before the first one is there.
     t.keys("\r");
     t.click(x, y);
-    t.keys("\x1b[B\x1b[B\x1b[B");
+    t.keys("\x1b[B\x1b[B\x1b[B\x1b[B");
     t.keys("no-such-program");
     t.keys("\r");
     t.wait("the second one to fail", |l| l.iter().any(|x| x.contains("no-such-program")) && !l.iter().any(|x| x.contains("esc cancel")));

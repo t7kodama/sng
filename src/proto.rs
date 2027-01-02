@@ -77,6 +77,8 @@ pub enum Kind {
     Claude,
     Codex,
     Other,
+    // At the end: a server from before the last update means the others by their position.
+    Agy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -326,6 +328,12 @@ mod tests {
             assert_eq!(read_msg::<ServerMsg>(&mut r).unwrap(), Some(m));
         }
         assert_eq!(read_msg::<ServerMsg>(&mut r).unwrap(), None);
+    }
+
+    #[test]
+    fn a_server_from_before_an_update_is_understood() {
+        let kinds = [Kind::Claude, Kind::Codex, Kind::Other, Kind::Agy];
+        assert_eq!(kinds.map(|k| postcard::to_stdvec(&k).unwrap()), [[0], [1], [2], [3]]);
     }
 
     #[test]

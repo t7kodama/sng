@@ -1,0 +1,14 @@
+● Running (Start-Sleep -Seconds 9) (ctrl+o to expand)
+⡿ 0/8 steps · Running command... 2s
+  ⎿  ● Repro step 1
+     ○ Repro step 2
+     ○ Repro step 3
+     ○ Repro step 4
+     ○ Repro step 5
+     ○ Repro step 6
+     ⋮ 2 more
+▸ Also say ACK. (alt+m to send immediately)
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  Press up to edit queued messages                    auto · Gemini Neon · high

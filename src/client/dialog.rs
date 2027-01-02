@@ -970,7 +970,7 @@ mod tests {
         let here = t.path().file_name().unwrap().to_str().unwrap();
         let mut d = launch(t.path());
         press(&mut d, KeyCode::Down);
-        let dir = zone(&mut d, 4);
+        let dir = zone(&mut d, 5);
         d.click(dir.x, dir.y);
         assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["codex"], here), "by mouse");
         let mut d = Dialog::launch(&Config::default(), t.path().into(), None, remembered(t.path(), &[(&["codex"], "a")]));
@@ -978,7 +978,7 @@ mod tests {
         press(&mut d, KeyCode::Up);
         assert_eq!(started(press(&mut d, KeyCode::Enter)), what(&["claude"], "a"), "by arrows");
         let mut d = launch(t.path());
-        (0..4).for_each(|_| drop(press(&mut d, KeyCode::Down)));
+        (0..5).for_each(|_| drop(press(&mut d, KeyCode::Down)));
         assert_eq!(press(&mut d, KeyCode::Enter), Outcome::Stay, "past an empty command line");
     }
 
@@ -1013,7 +1013,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (typed, kept) in [("deploy --key 1", true), (" deploy --key 1", false), ("\u{3000}deploy --key 1", false)] {
             let mut d = launch(dir.path());
-            (0..3).for_each(|_| drop(press(&mut d, KeyCode::Down)));
+            (0..4).for_each(|_| drop(press(&mut d, KeyCode::Down)));
             assert!(d.launched().is_none());
             typed.chars().for_each(|c| drop(press(&mut d, KeyCode::Char(c))));
             assert_eq!(spec(press(&mut d, KeyCode::Enter)).argv, ["deploy", "--key", "1"]);
@@ -1096,7 +1096,7 @@ mod tests {
     fn command_can_be_typed() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = launch(dir.path());
-        for _ in 0..3 {
+        for _ in 0..4 {
             press(&mut d, KeyCode::Down);
         }
         for c in "npm test".chars() {

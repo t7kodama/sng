@@ -101,7 +101,7 @@ impl Default for Config {
             restore: true,
             shell: Vec::new(),
             scrollback: 10_000,
-            agents: vec![preset("Claude Code", &["claude"]), preset("Codex", &["codex"]), preset("Shell", &[])],
+            agents: vec![preset("Claude Code", &["claude"]), preset("Codex", &["codex"]), preset("Shell", &[]), preset("Antigravity", &["agy"])],
         }
     }
 }
@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(c.prefix, "ctrl+b");
         assert_eq!(c.fx, Fx::High);
         assert!(c.claude_hooks);
-        assert_eq!(c.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Claude Code", "Codex", "Shell"]);
+        assert_eq!(c.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Claude Code", "Codex", "Shell", "Antigravity"]);
     }
 
     #[test]

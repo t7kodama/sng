@@ -504,6 +504,7 @@ fn spawn(shared: &Arc<Shared>, core: &mut Core, spec: SpawnSpec) -> Result<(Pane
         (Kind::Claude, Conversation::None) if launch.argv == info.argv => Conversation::Unsure,
         (Kind::Claude, talk) => talk,
         (Kind::Codex, _) => resume::conversation("codex", &info.argv),
+        (Kind::Agy, _) => resume::conversation("agy", &info.argv),
         _ => Conversation::None,
     };
     let slot = Slot {
@@ -609,6 +610,7 @@ impl Core {
         let program = match kind {
             Kind::Claude => "claude".to_string(),
             Kind::Codex => "codex".to_string(),
+            Kind::Agy => "agy".to_string(),
             Kind::Other => procs::stem(argv.first().map_or("", |s| s)),
         };
         let place = if cwd == crate::paths::home() { "~".into() } else { cwd.file_name().map_or_else(|| "/".into(), |n| n.to_string_lossy()) };
@@ -1055,6 +1057,7 @@ impl Core {
         slot.talk = match kind {
             Kind::Claude => Some(resume::conversation("claude", &agent_argv)).filter(|t| *t != Conversation::None).unwrap_or(Conversation::Unsure),
             Kind::Codex => resume::conversation("codex", &agent_argv),
+            Kind::Agy => resume::conversation("agy", &agent_argv),
             Kind::Other => Conversation::None,
         };
         slot.hinted = None;

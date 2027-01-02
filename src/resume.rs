@@ -46,6 +46,7 @@ pub fn without_id(agent: &str, alone: bool) -> Option<Vec<String>> {
         ("claude", false) => argv(&["claude", "--resume"]),
         ("codex", true) => argv(&["codex", "resume", "--last"]),
         ("codex", false) => argv(&["codex", "resume"]),
+        ("agy", true) => argv(&["agy", "--continue"]),
         _ => None,
     }
 }
@@ -82,6 +83,11 @@ const CODEX: Options = Options {
     one: &["-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "-c", "--config", "--enable", "--disable", "--add-dir", "-C", "--cd", "--local-provider"],
     many: &[],
 };
+const AGY: Options = Options {
+    plain: &["--sandbox", "--dangerously-skip-permissions", "--server", "--no-server", "--remote-agent", "--remote-control"],
+    one: &["--mode", "--model", "--effort", "--agent", "--add-dir", "--settings", "--project", "--log-file"],
+    many: &[],
+};
 
 struct Options {
     plain: &'static [&'static str],
@@ -107,6 +113,7 @@ pub fn essence(agent: &str, argv: &[String]) -> Vec<String> {
     let known = match agent {
         "claude" => CLAUDE,
         "codex" => CODEX,
+        "agy" => AGY,
         _ => return argv.to_vec(),
     };
     let Some((mut out, args)) = program(agent, argv) else { return vec![agent.to_string()] };
@@ -135,7 +142,9 @@ pub fn essence(agent: &str, argv: &[String]) -> Vec<String> {
 
 /// What a command line itself says about the conversation.
 pub fn conversation(agent: &str, argv: &[String]) -> Conversation {
-    let Some((_, args)) = program(agent, argv) else { return Conversation::None };
+    // Nobody tells us whether something has been said to an Antigravity.
+    let silent = if agent == "agy" { Conversation::Unsure } else { Conversation::None };
+    let Some((_, args)) = program(agent, argv) else { return silent };
     let id = |v: Option<&String>| match v {
         Some(v) if !v.starts_with('-') => Conversation::Known(v.clone()),
         _ => Conversation::Unsure,
@@ -148,16 +157,16 @@ pub fn conversation(agent: &str, argv: &[String]) -> Conversation {
     }
     for (i, a) in args.iter().enumerate() {
         match a.as_str() {
-            "--resume" | "-r" | "--session-id" => return id(args.get(i + 1)),
+            "--resume" | "-r" | "--session-id" | "--conversation" => return id(args.get(i + 1)),
             "--continue" | "-c" => return Conversation::Unsure,
             _ => {
-                if let Some(v) = a.strip_prefix("--resume=").or(a.strip_prefix("--session-id=")) {
+                if let Some(v) = ["--resume=", "--session-id=", "--conversation="].iter().find_map(|o| a.strip_prefix(o)) {
                     return Conversation::Known(v.to_string());
                 }
             }
         }
     }
-    Conversation::None
+    silent
 }
 
 fn uuid(s: &str) -> bool {
@@ -207,6 +216,8 @@ mod tests {
         assert_eq!(essence("claude", &v("claude -p hello --unknown x --effort=high")), v("claude --effort=high"));
         assert_eq!(essence("codex", &["codex".into(), "-m".into(), "o9".into(), "fix it".into()]), v("codex -m o9"));
         assert_eq!(essence("codex", &v("codex exec rm")), v("codex"));
+        let argv: Vec<String> = ["agy", "--model", "gemini", "-i", "delete the old tables", "--sandbox", "--add-dir=/a"].map(String::from).to_vec();
+        assert_eq!(essence("agy", &argv), v("agy --model gemini --sandbox --add-dir=/a"));
         assert_eq!(essence("claude", &v("/bin/zsh")), v("claude"), "an agent inside a shell");
         assert_eq!(essence("kimi", &v("kimi --session a")), v("kimi --session a"));
     }
@@ -235,6 +246,12 @@ mod tests {
         assert_eq!(conversation("codex", &v(&format!("codex resume -m x {ID}"))), known);
         assert_eq!(conversation("codex", &v("codex resume --last")), Unsure);
         assert_eq!(conversation("codex", &v("codex -c a=b")), None, "that is a setting");
+        for s in ["agy --conversation ID", "agy --conversation=ID", "agy --sandbox -r ID"] {
+            assert_eq!(conversation("agy", &v(&s.replace("ID", ID))), known, "{s}");
+        }
+        for s in ["agy", "agy --continue", "agy -c", "/bin/zsh"] {
+            assert_eq!(conversation("agy", &v(s)), Unsure, "{s}");
+        }
     }
 
     #[test]
@@ -250,5 +267,8 @@ mod tests {
         assert_eq!(r("codex", "codex", &Unsure, true), "codex resume --last");
         assert_eq!(r("claude", "node /x/@anthropic-ai/claude-code/cli.js --verbose", &known, true), "node /x/@anthropic-ai/claude-code/cli.js --verbose --resume ID");
         assert_eq!(r("kimi", "kimi --session a", &None, true), "kimi --session a");
+        assert_eq!(r("agy", "agy --sandbox", &known, false), "agy --sandbox --conversation ID");
+        assert_eq!(r("agy", "agy", &Unsure, true), "agy --continue");
+        assert_eq!(r("agy", "agy", &Unsure, false), "agy", "it has no option for a list to choose from");
     }
 }
