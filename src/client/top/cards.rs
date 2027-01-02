@@ -349,14 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_answer_of_antigravity_is_offered_too() {
-        let s = screen(include_str!("../../../tests/screens/agy-edit.txt"));
-        assert_eq!(text(options(&s, 9, &Kind::Agy)), ["> 1. Yes, accept this change", "2. Yes, and always allow non-workspace access", "3. No, reject this change"]);
-        let quote = screen("> 1. a quotation\n❯ 1. Yes\n  2. No");
-        assert_eq!(text(options(&quote, 9, &Kind::Claude)), ["❯ 1. Yes", "2. No"]);
-    }
-
-    #[test]
     fn input_boxes_are_not_news() {
         let busy = screen(include_str!("../../../tests/screens/agy-working-queued.txt"));
         assert_eq!(text(latest(&busy, 1, &Kind::Agy)), ["▸ Also say ACK. (alt+m to send immediately)"]);

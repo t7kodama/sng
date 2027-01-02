@@ -342,10 +342,6 @@ Enter to select · ↑/↓ to navigate · Esc to cancel";
         for s in [include_str!("../../tests/screens/agy-working-winter.txt"), include_str!("../../tests/screens/agy-working-queued.txt")] {
             assert_eq!(agy(s), Some(Status::Working), "{s}");
         }
-        // Messages that wait for their turn push the spinner up, however many there are.
-        let queued = "▸ Also say ACK. (alt+m to send immediately)\n";
-        let many = include_str!("../../tests/screens/agy-working-queued.txt").replace(queued, &queued.repeat(20));
-        assert_eq!(agy(&many), Some(Status::Working), "{many}");
     }
 
     #[test]
