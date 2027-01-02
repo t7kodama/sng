@@ -48,6 +48,8 @@ impl History {
 
     /// Starts from the file, because another window may have changed it.
     fn change(&mut self, f: impl FnOnce(&mut Vec<Entry>)) -> io::Result<()> {
+        let turn = std::fs::File::create(self.file.with_extension("lock"))?;
+        turn.lock()?; // until it is dropped
         let mut entries = read(&self.file)?;
         f(&mut entries);
         let next = self.file.with_extension("new");
@@ -97,6 +99,18 @@ mod tests {
         }
         assert_eq!(h.entries().len(), KEPT);
         assert_eq!(h.entries()[0], entry("x", &(KEPT + 4).to_string()));
+    }
+
+    #[test]
+    fn nothing_is_lost_when_windows_write_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for who in ["a", "b", "c", "d"] {
+                let dir = dir.path();
+                s.spawn(move || (0..10).for_each(|i| History::load(dir).add(entry(who, &i.to_string())).unwrap()));
+            }
+        });
+        assert_eq!(History::load(dir.path()).entries().len(), 40);
     }
 
     #[test]
