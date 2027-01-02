@@ -6,7 +6,7 @@
 
 use super::world::World;
 use crate::proto::{PaneId, PaneInfo, Status};
-use crate::server::detect::detect;
+use crate::server::detect::{detect, takes_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -146,9 +146,11 @@ fn asks_already(world: &World, p: &PaneInfo) -> bool {
     matches!(shows(world, p), Some(Status::Blocked | Status::Idle))
 }
 
-/// Whether a pane wants a decision, by its state or by its looks.
+/// Whether a pane wants a decision, by its state or by its looks. Who waits for a text is
+/// not at a dialog.
 fn asks(world: &World, p: &PaneInfo) -> bool {
-    p.status == Status::Blocked || shows(world, p) == Some(Status::Blocked)
+    let blocked = p.status == Status::Blocked || shows(world, p) == Some(Status::Blocked);
+    blocked && !world.screens.get(&p.id).is_some_and(|s| takes_text(&p.kind, &s.text()))
 }
 
 /// The pane that gets the keys while this one is on screen: maybe a neighbor in a split.
@@ -703,6 +705,45 @@ mod tests {
             s.wait(600);
             assert_eq!(s.tick(), Step::Open(2), "{lines:?}");
         }
+    }
+
+    #[test]
+    fn a_dot_gets_a_whole_sentence() {
+        let mut s = Sim::new(&[(Blocked, 10), (Blocked, 20)]);
+        for p in &mut s.world.state.panes {
+            p.kind = crate::proto::Kind::Codex;
+        }
+        let dot = |text: &str, state: &str| {
+            let (line, note) = (format!("› {text}"), format!("  Dot · {state} · ctrl+/ to switch · ctrl+c to close"));
+            let mut m = crate::client::world::fake_screen(1, 80, 10, &["12:00 dot │ Which dates?", "", &line, "", "  Juniper", &note]);
+            if let crate::proto::ServerMsg::Screen(u) = &mut m {
+                (u.cursor.x, u.cursor.y) = (2 + text.chars().count() as u16, 2);
+            }
+            m
+        };
+        s.world.apply(&dot("", "waiting on you"));
+        s.flow.start(s.now, &s.world);
+        s.wait(2000);
+        s.key();
+        s.becomes(2, Working);
+        s.wait(600);
+        assert_eq!(s.tick(), Step::Open(1), "by itself");
+        s.wait(1000);
+        for _ in 0..8 {
+            assert!(!s.flow.is_doubtful(s.now, Key::Text(1), &s.world));
+            assert!(s.press(Key::Text(1)), "this is no dialog");
+            s.wait(100);
+        }
+        // The Dot goes on by itself while the answer is being written.
+        s.world.apply(&dot("the last", "working"));
+        s.becomes(1, Working);
+        s.becomes(2, Blocked);
+        s.wait(20_000);
+        assert_eq!(s.tick(), Step::Stay);
+        assert!(s.key());
+        s.world.apply(&dot("", "working"));
+        s.wait(600);
+        assert_eq!(s.tick(), Step::Open(2), "now it is sent");
     }
 
     #[test]

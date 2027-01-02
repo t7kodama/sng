@@ -6,7 +6,7 @@ use crate::gfx::buffer::{fit, width, wrap, Buffer, Style};
 use crate::gfx::color::{mix, scale, xterm};
 use crate::layout::Rect;
 use crate::proto::*;
-use crate::server::detect::is_rule;
+use crate::server::detect::{is_rule, takes_text};
 
 pub struct Card<'a> {
     pub number: usize,
@@ -241,6 +241,9 @@ fn latest<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
 
 /// What a blocked agent wants to know: the dialog at the bottom, without its ornaments.
 fn question<'a>(s: &'a Screen, n: usize, kind: &Kind) -> Vec<&'a Row> {
+    if *kind == Kind::Codex && takes_text(kind, &s.text()) {
+        return latest(s, n, kind);
+    }
     let text: Vec<String> = s.lines.iter().map(|r| string(r).trim().to_lowercase()).collect();
     let asks = |l: &String| ["would you like to", "do you want to", "do you trust", "allow command"].iter().any(|q| l.starts_with(q));
     // Claude puts the matter between a rule and the question, Codex below the question.
@@ -334,6 +337,12 @@ mod tests {
             text(question(&screen(CODEX), 4, &Kind::Codex)),
             ["Would you like to run the following command?", "Environment: local", "Reason: create a file", "$ touch made-by-mock"]
         );
+    }
+
+    #[test]
+    fn a_dot_that_waits_has_said_why() {
+        let s = screen("● Juniper · waiting on you\n\n12:00 you │ Plan the trip\n\n12:01 dot │ Which dates?\n\n› \n\n  Juniper\n  Dot · waiting on you · ctrl+c to close");
+        assert_eq!(text(question(&s, 1, &Kind::Codex)), ["12:01 dot │ Which dates?"]);
     }
 
     #[test]

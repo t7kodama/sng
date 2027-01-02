@@ -174,7 +174,7 @@ for d in ~/work/*/; do sng new --cwd "$d" -- claude; done
 | `■` | shell | エージェントではない普通の端末 |
 | `×` | exited | 異常終了、または結果が残っているコマンド |
 
-Claude Code と Codex の状態は端末タイトルと画面下部の文字から、Antigravity CLI（`agy`）の状態は画面下部の文字から判断します。シェルの中で `claude` と打った場合も認識します。
+Claude Code と Codex の状態は端末タイトルと画面下部の文字から、Antigravity CLI（`agy`）の状態は画面下部の文字から判断します。Codex で `/dot`（OpenAI Dots）を開いている間は、Dot の状態を表示します。シェルの中で `claude` と打った場合も認識します。
 
 `sng` から起動した Claude Code には `--settings` でそのセッション限りのフックを渡します。使用中のツールやサブエージェントを知るためで、**あなたの Claude の設定ファイルは変更しません**。不要なら `claude_hooks = false` にします。
 
@@ -184,6 +184,7 @@ Claude Code と Codex の状態は端末タイトルと画面下部の文字か�
 
 - 確認の範囲: Linux は本物の Claude Code と Codex で確認しました（AI の応答は模擬）。macOS と Windows は本物の実行ファイルを動かす自動テストが中心で、手動での確認はほとんどできていません
 - Antigravity CLI は、Linux の本物の `agy` 1.6.7 で、状態と未送信の文の判定を確認しました（AI の応答は模擬）。画面の文字から判断するので、ほかのバージョンでは確認待ちを見逃す可能性があります。macOS と Windows の本物の `agy` では未確認です
+- **Codex の `/dot` は、本物の Dot では未確認です。** Codex 側でまだ開発中の機能なので、0.180.0 のソースに合わせて作りました。幅が 80 桁より狭いペインでは Codex が Dot の状態を省くことがあり、そのときは「待機」になります。Dot を開いている間、コーディング用の会話の状態は、Codex が画面に出す承認依頼のほかは分かりません。トップ画面の `i` で送る指示も Dot に届きます
 - Debian と Ubuntu には同じ名前のコマンドを持つ別のパッケージ `sng`（PNG 画像のツール）があります
 - 24 ビットカラーの端末を推奨します（Windows Terminal、iTerm2、Ghostty、WezTerm、kitty など）。それ以外では 256 色になります
 - 背景が明るい端末では `force_dark = true` を試してください

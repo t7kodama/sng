@@ -174,7 +174,7 @@ This recreates your tabs, splits, folders and names from [herdr](https://github.
 | `■` | shell | A plain terminal without an agent |
 | `×` | exited | Has failed, or is a command whose result is still there |
 
-For Claude Code and Codex, sng reads the state from the terminal title and the bottom of the screen, for Antigravity CLI (`agy`) from the bottom of the screen. It also notices a `claude` you typed into a shell.
+For Claude Code and Codex, sng reads the state from the terminal title and the bottom of the screen, for Antigravity CLI (`agy`) from the bottom of the screen. While `/dot` (OpenAI Dots) is open in Codex, it shows the state of the Dot. It also notices a `claude` you typed into a shell.
 
 Claude Code sessions started by `sng` get hooks for that session through `--settings`, so that sng knows about tools and subagents. **Your own Claude settings are not changed.** To do without, set `claude_hooks = false`.
 
@@ -184,6 +184,7 @@ The "SINGULARITY INDEX" is computed from the number of agents at work and their 
 
 - How well it is tested: on Linux with the real Claude Code and Codex, answered by a simulated API. On macOS and Windows with automated tests that run the real program, but hardly by hand yet
 - With Antigravity CLI, how sng reads the state and the input box was checked on Linux with the real `agy` 1.6.7 (the answers of the AI were simulated). sng goes by the text on the screen, so with other versions it may miss that `agy` waits for you. The real `agy` has not been tested on macOS and Windows
+- **`/dot` in Codex has not been tested with a real Dot.** Codex is still developing it, so sng follows the source of 0.180.0. In panes of less than 80 columns, Codex may leave out the state of the Dot, which then counts as idle. While a Dot is open, all that sng can tell about the coding conversation is that it needs an approval, if Codex says so. Instructions sent with `i` from the top screen go to the Dot, too
 - Debian and Ubuntu have a package `sng`, a tool for PNG images, whose command has the same name
 - A terminal with 24-bit color is best, such as Windows Terminal, iTerm2, Ghostty, WezTerm or kitty. Others get 256 colors
 - With a light background, try `force_dark = true`
